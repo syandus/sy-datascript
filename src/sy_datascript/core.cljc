@@ -313,11 +313,64 @@
     (vector? tx) (let [[op] tx]
                    (contains? ops op))))
 
+(defn series-targets
+  [tx]
+  (when (vector? tx)
+    (let [[op] tx]
+      (case op
+        (:sy/new-item-in-series
+         :sy/reorder-item-in-series
+         :sy/delete-item-in-series)
+        (let [[_op id-attr index-attr] tx]
+          [[:series id-attr index-attr]])
+
+        (:sy/new-item-in-parented-series
+         :sy/reorder-item-in-parented-series
+         :sy/delete-item-in-parented-series
+         :sy/insert-item-into-parented-series
+         :sy/remove-item-in-parented-series)
+        (let [[_op parent-lookup-ref parent-child-attr id-attr index-attr] tx]
+          [[:parented parent-lookup-ref parent-child-attr id-attr index-attr]])
+
+        :sy/migrate-item-across-parented-series
+        (let [[_op src-parent-lookup-ref dst-parent-lookup-ref
+               parent-child-attr id-attr index-attr] tx]
+          (distinct [[:parented src-parent-lookup-ref parent-child-attr id-attr index-attr]
+                     [:parented dst-parent-lookup-ref parent-child-attr id-attr index-attr]]))
+
+        nil))))
+
+(defn assert-safe-series-batch
+  [tx-data]
+  (let [by-target
+        (reduce
+         (fn [acc [tx-index tx]]
+           (reduce
+            (fn [acc target]
+              (update acc target (fnil conj [])
+                      {:tx-index tx-index
+                       :op (first tx)
+                       :tx tx}))
+            acc
+            (series-targets tx)))
+         {}
+         (map-indexed vector tx-data))]
+    (when-let [[target ops] (->> by-target
+                                 (filter (fn [[_target ops]]
+                                           (< 1 (count ops))))
+                                 (first))]
+      (throw (ex-info "Unsafe batched sy-datascript series operations"
+                      {:type :sy-datascript/unsafe-series-batch
+                       :target target
+                       :ops ops})))))
+
 (defn eval-ops-loop [db input-tx-data]
   (-> (loop [tx-data input-tx-data]
         (if (some sy-op? tx-data)
-          (recur (->> (map (partial eval-tx db) tx-data)
-                      (mapcat identity)))
+          (do
+            (assert-safe-series-batch tx-data)
+            (recur (->> (map (partial eval-tx db) tx-data)
+                        (mapcat identity))))
           tx-data))
       (vec)))
 

@@ -136,7 +136,6 @@
     (transact! *db [[:sy/delete-item-in-series :uuid :i "a" 0]])
     (is (= 0 (count (ds/datoms @*db :eavt))))))
 
-
 (deftest delete-nonexistent-test-2
   (let [*db (ds/create-conn {:uuid {:db/unique :db.unique/identity}})]
     (transact! *db [{:uuid "a" :i 0}])

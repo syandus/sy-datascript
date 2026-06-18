@@ -6,12 +6,23 @@
    [test.series]
    [test.parented-series]))
 
+(defn thrown-ex-data
+  [f]
+  (try
+    (f)
+    nil
+    (catch #?(:clj clojure.lang.ExceptionInfo :cljs :default) e
+      (ex-data e))))
+
+(defn unsafe-series-batch?
+  [ex-data]
+  (= :sy-datascript/unsafe-series-batch (:type ex-data)))
 
 (deftest passthrough-test
   (let [*db (ds/create-conn {:uuid {:db/unique :db.unique/identity}})
         get-attr (fn [k e]
-                     (-> (ds/pull @*db [k] e)
-                         k))]
+                   (-> (ds/pull @*db [k] e)
+                       k))]
     (transact! *db [{:uuid 1 :foo :bar}])
     (is (= :bar (get-attr :foo [:uuid 1])))))
 
@@ -20,19 +31,19 @@
 (deftest only-if-exists-test
   (let [*db (ds/create-conn {:uuid {:db/unique :db.unique/identity}})
         get-attr (fn [k e]
-                     (-> (ds/pull @*db [k] e)
-                         k))]
+                   (-> (ds/pull @*db [k] e)
+                       k))]
     (transact! *db [{:uuid 1 :x 1}])
     (let [id 1]
       (transact! *db [[:sy/only-if-exists :uuid id
-                         [:db/add [:uuid id] :y 2]]])
+                       [:db/add [:uuid id] :y 2]]])
       (is (= 1 (count (ds/datoms @*db :avet :uuid id))))
       (is (= 2 (get-attr :y [:uuid id]))))
     (let [id 2]
       (transact! *db [[:sy/only-if-exists :uuid id
                        [:db/add [:uuid id] :y 2]]])
       (is (= 0 (count (ds/datoms @*db :avet :uuid id)))))
-    
+
     nil))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -74,13 +85,123 @@
                      [:db/add e :x "buzz"]]])
     (is (= "buzz" (get-attr :x e)))
     (is (= 2 (get-attr :cas e)))
-    
+
     (transact! *db [[:sy/compare-and-swap e :cas 2
                      [:db/add e :cat "cat"]
                      [:db/add e :dog "dog"]]])
     (is (= 3 (get-attr :cas e)))
     (is (= "cat" (get-attr :cat e)))
     (is (= "dog" (get-attr :dog e)))
+
+    nil))
+
+(deftest unsafe-series-batch-test
+  (let [schema {:uuid {:db/unique :db.unique/identity}
+                :other/uuid {:db/unique :db.unique/identity}
+                :parent/uuid {:db/unique :db.unique/identity}
+                :parent/child {:db/valueType :db.type/ref
+                               :db/cardinality :db.cardinality/many}
+                :child/uuid {:db/unique :db.unique/identity}}
+        *db (ds/create-conn schema)
+        get-attr (fn [k e]
+                   (-> (ds/pull @*db [k] e)
+                       k))]
+    (let [ex-data (thrown-ex-data
+                   #(transact! *db [[:sy/new-item-in-series :uuid :i
+                                     {:uuid "a"}]
+                                    [:sy/new-item-in-series :uuid :i
+                                     {:uuid "b"}]]))]
+      (is (unsafe-series-batch? ex-data))
+      (is (= [:series :uuid :i] (:target ex-data)))
+      (is (= [0 1] (mapv :tx-index (:ops ex-data)))))
+
+    (is (= 0 (count (ds/datoms @*db :eavt))))
+
+    (transact! *db [[:sy/new-item-in-series :uuid :i
+                     {:uuid "a"}]
+                    [:sy/new-item-in-series :other/uuid :i
+                     {:other/uuid "other-a"}]])
+
+    (is (= 0 (get-attr :i [:uuid "a"])))
+    (is (= 0 (get-attr :i [:other/uuid "other-a"])))
+
+    (transact! *db [{:parent/uuid "p1"}
+                    {:parent/uuid "p2"}])
+
+    (let [ex-data (thrown-ex-data
+                   #(transact! *db [[:sy/new-item-in-parented-series
+                                     [:parent/uuid "p1"] :parent/child
+                                     :child/uuid :i
+                                     {:child/uuid "c1"}]
+                                    [:sy/new-item-in-parented-series
+                                     [:parent/uuid "p1"] :parent/child
+                                     :child/uuid :i
+                                     {:child/uuid "c2"}]]))]
+      (is (unsafe-series-batch? ex-data))
+      (is (= [:parented [:parent/uuid "p1"] :parent/child :child/uuid :i]
+             (:target ex-data))))
+
+    (transact! *db [[:sy/new-item-in-parented-series
+                     [:parent/uuid "p1"] :parent/child
+                     :child/uuid :i
+                     {:child/uuid "c1"}]
+                    [:sy/new-item-in-parented-series
+                     [:parent/uuid "p2"] :parent/child
+                     :child/uuid :i
+                     {:child/uuid "c2"}]])
+
+    (is (= 0 (get-attr :i [:child/uuid "c1"])))
+    (is (= 0 (get-attr :i [:child/uuid "c2"])))
+
+    (let [ex-data (thrown-ex-data
+                   #(transact! *db [[:sy/reorder-item-in-parented-series
+                                     [:parent/uuid "p1"] :parent/child
+                                     :child/uuid :i "c1" 0]
+                                    [:sy/remove-item-in-parented-series
+                                     [:parent/uuid "p1"] :parent/child
+                                     :child/uuid :i "c1"]]))]
+      (is (unsafe-series-batch? ex-data))
+      (is (= [:parented [:parent/uuid "p1"] :parent/child :child/uuid :i]
+             (:target ex-data))))
+
+    (let [ex-data (thrown-ex-data
+                   #(transact! *db [[:sy/migrate-item-across-parented-series
+                                     [:parent/uuid "p1"] [:parent/uuid "p2"]
+                                     :parent/child :child/uuid :i "c1" 0]
+                                    [:sy/new-item-in-parented-series
+                                     [:parent/uuid "p2"] :parent/child
+                                     :child/uuid :i
+                                     {:child/uuid "c3"}]]))]
+      (is (unsafe-series-batch? ex-data))
+      (is (= [:parented [:parent/uuid "p2"] :parent/child :child/uuid :i]
+             (:target ex-data))))
+
+    nil))
+
+(deftest unsafe-series-batch-with-test
+  (let [db (ds/empty-db {:uuid {:db/unique :db.unique/identity}})
+        ex-data (thrown-ex-data
+                 #(sds/with db [[:sy/new-item-in-series :uuid :i
+                                 {:uuid "a"}]
+                                [:sy/new-item-in-series :uuid :i
+                                 {:uuid "b"}]]))]
+    (is (unsafe-series-batch? ex-data))
+    (is (= [:series :uuid :i] (:target ex-data)))))
+
+(deftest unsafe-series-batch-cas-recursive-test
+  (let [*db (ds/create-conn {:uuid {:db/unique :db.unique/identity}})]
+    (transact! *db [{:uuid "gate"}])
+    (let [ex-data (thrown-ex-data
+                   #(transact! *db [[:sy/compare-and-swap [:uuid "gate"] :cas 0
+                                     [:sy/new-item-in-series :uuid :i
+                                      {:uuid "a"}]
+                                     [:sy/new-item-in-series :uuid :i
+                                      {:uuid "b"}]]]))]
+      (is (unsafe-series-batch? ex-data))
+      (is (= [:series :uuid :i] (:target ex-data))))
+
+    (is (nil? (-> (ds/pull @*db [:cas] [:uuid "gate"])
+                  :cas)))
 
     nil))
 

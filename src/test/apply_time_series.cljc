@@ -92,8 +92,9 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; named cases
 
-;; p1 holds a(:i 2) b(:i 0) c(no :i) d(:i 0) and g (no :child/uuid, :i 0);
-;; p2 holds a and e(:i 5); f(:i 1) has no parent
+;; p1 holds a(:i 2) b(:i 0) c(no :i) d(:i 0); p2 holds a and e(:i 5); p3
+;; holds g (no :child/uuid, :i 0), so every op on p3 throws; f(:i 1) has no
+;; parent
 (defn small-db
   []
   (ds/db-with
@@ -107,9 +108,11 @@
     {:db/id -1 :child/tag "g" :i 0}
     {:parent/uuid "p1"
      :parent/child [[:child/uuid "a"] [:child/uuid "b"] [:child/uuid "c"]
-                    [:child/uuid "d"] -1]}
+                    [:child/uuid "d"]]}
     {:parent/uuid "p2"
-     :parent/child [[:child/uuid "a"] [:child/uuid "e"]]}]))
+     :parent/child [[:child/uuid "a"] [:child/uuid "e"]]}
+    {:parent/uuid "p3"
+     :parent/child [-1]}]))
 
 (deftest detach-everywhere-expansion-test
   (let [db (small-db)]
@@ -166,6 +169,77 @@
            (ats/retract-attr-of-children
             db [:sy/retract-attr-of-children [:parent/uuid "missing"]
                 :parent/child :child/uuid :i])))))
+
+(defn- thrown-type [f]
+  (try
+    (f)
+    nil
+    (catch #?(:clj Exception :cljs :default) e
+      (:type (ex-data e)))))
+
+;; four children at :i 0-3; child b loses its id, child a goes: renumbering
+;; without b would leave b colliding with c at 1, so every op on the parent
+;; refuses; with every id present the ops behave as before
+(deftest child-without-id-refused-test
+  (let [db (ds/db-with (ds/empty-db schema)
+                       [{:child/uuid "a" :i 0}
+                        {:child/uuid "b" :i 1}
+                        {:child/uuid "c" :i 2}
+                        {:child/uuid "d" :i 3}
+                        {:parent/uuid "p"
+                         :parent/child [[:child/uuid "a"] [:child/uuid "b"]
+                                        [:child/uuid "c"] [:child/uuid "d"]]}])
+        b (ds/entid db [:child/uuid "b"])
+        stripped (ds/db-with db [[:db/retract b :child/uuid "b"]
+                                 [:db/add b :child/tag "uuid-less"]])
+        detach #(ats/detach-everywhere
+                 % [:sy/detach-everywhere :parent/child :child/uuid :i "a"])
+        renumber #(ats/renumber-children
+                   (ds/db-with % [[:db.fn/retractEntity [:child/uuid "a"]]])
+                   [:sy/renumber-children [:parent/uuid "p"] :parent/child :child/uuid :i])
+        retract #(ats/retract-attr-of-children
+                  % [:sy/retract-attr-of-children [:parent/uuid "p"]
+                     :parent/child :child/uuid :i])]
+    (testing "a child with no id makes each op throw"
+      (is (= :sy-datascript/child-without-id (thrown-type #(detach stripped))))
+      (is (= :sy-datascript/child-without-id (thrown-type #(renumber stripped))))
+      (is (= :sy-datascript/child-without-id (thrown-type #(retract stripped))))
+      (is (= {:type :sy-datascript/child-without-id
+              :parent (ds/entid db [:parent/uuid "p"])
+              :child b
+              :parent-child-attr :parent/child
+              :id-attr :child/uuid}
+             (try (retract stripped) nil
+                  (catch #?(:clj Exception :cljs :default) e (ex-data e))))))
+    (testing "small-db's p3 holds only an id-less child"
+      (let [db (small-db)]
+        (is (= :sy-datascript/child-without-id
+               (thrown-type #(ats/renumber-children
+                              db [:sy/renumber-children [:parent/uuid "p3"]
+                                  :parent/child :child/uuid :i]))))
+        (is (= [[:db/add [:child/uuid "b"] :i 0]
+                [:db/add [:child/uuid "d"] :i 1]
+                [:db/add [:child/uuid "f"] :i 2]
+                [:db/add [:child/uuid "a"] :i 3]
+                [:db/add [:child/uuid "e"] :i 4]]
+               (ats/renumber-series db [:sy/renumber-series :child/uuid :i]))
+            "renumber-series is unchanged: its series is the entities with ids")))
+    (testing "with every id present the ops behave as before"
+      (is (= [[:db.fn/retractAttribute [:child/uuid "a"] :i]
+              [:db/retract [:parent/uuid "p"] :parent/child [:child/uuid "a"]]
+              [:db/add [:child/uuid "b"] :i 0]
+              [:db/add [:child/uuid "c"] :i 1]
+              [:db/add [:child/uuid "d"] :i 2]]
+             (detach db)))
+      (is (= [[:db/add [:child/uuid "b"] :i 0]
+              [:db/add [:child/uuid "c"] :i 1]
+              [:db/add [:child/uuid "d"] :i 2]]
+             (renumber db)))
+      (is (= [[:db.fn/retractAttribute [:child/uuid "a"] :i]
+              [:db.fn/retractAttribute [:child/uuid "b"] :i]
+              [:db.fn/retractAttribute [:child/uuid "c"] :i]
+              [:db.fn/retractAttribute [:child/uuid "d"] :i]]
+             (retract db))))))
 
 (deftest detach-after-unseen-move-test
   ;; an author saw a in p1 and saved a detach; before it applies another
@@ -666,15 +740,33 @@
      [ats/retract-attr-of-children
       [:sy/retract-attr-of-children parent-ref :parent/child id-attr :i]]}))
 
+(defn expect-child-without-id?
+  "true when op-key must throw :sy-datascript/child-without-id on the fixture:
+  a parent it renumbers (each parent of the detached child, or the named
+  parent) holds a child with no id"
+  [{:keys [links child-id parent-ident id-attr ref-ids?] :as fixture} op-key]
+  (let [id-less? (fn [p]
+                   (some (fn [[p* c]] (and (= p p*) (not (child-id-attrs (first c)))))
+                         links))
+        child-ref [id-attr (if ref-ids? (target-ident fixture child-id) child-id)]]
+    (boolean
+     (case op-key
+       :detach-everywhere (some (fn [[p c]] (and (= child-ref c) (id-less? p))) links)
+       (:renumber-children :retract-attr-of-children) (id-less? parent-ident)
+       :renumber-series false))))
+
 (defn run-op
   [fixture order-seed op-key]
   (let [db (build-db fixture order-seed)
-        [f tx] (get (fixture-ops db fixture) op-key)
-        expansion (f db tx)
-        db-after (ds/db-with db expansion)]
-    {:expansion (normalize db expansion)
-     :db-after db-after
-     :value (db-value db-after)}))
+        [f tx] (get (fixture-ops db fixture) op-key)]
+    (try
+      (let [expansion (f db tx)
+            db-after (ds/db-with db expansion)]
+        {:expansion (normalize db expansion)
+         :db-after db-after
+         :value (db-value db-after)})
+      (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) e
+        {:thrown (:type (ex-data e))}))))
 
 (defn check-invariant
   [{:keys [child-id parent-ident id-attr ref-ids?] :as fixture} op-key
@@ -739,9 +831,251 @@
           op-key [:detach-everywhere :renumber-series
                   :renumber-children :retract-attr-of-children]]
     (let [order-seeds [(+ (* seed 1000) 1) (+ (* seed 1000) 2) (+ (* seed 1000) 3)]
-          [first-run & runs] (map #(run-op fixture % op-key) order-seeds)
+          [first-run & runs :as all-runs] (map #(run-op fixture % op-key) order-seeds)
           msg (str "seed " seed ", op " op-key ", order seeds " order-seeds)]
-      (check-invariant fixture op-key first-run msg)
-      (doseq [run runs]
-        (is (= (:expansion first-run) (:expansion run)) msg)
-        (is (= (:value first-run) (:value run)) msg)))))
+      (if (expect-child-without-id? fixture op-key)
+        (doseq [run all-runs]
+          (is (= {:thrown :sy-datascript/child-without-id} run) msg))
+        (do
+          (is (not (contains? first-run :thrown)) (str msg " " (pr-str first-run)))
+          (check-invariant fixture op-key first-run msg)
+          (doseq [run runs]
+            (is (= (:expansion first-run) (:expansion run)) msg)
+            (is (= (:value first-run) (:value run)) msg)))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; key oracle: a frozen copy of the released key function (master at 3b50178),
+;; whose output the faster one must keep for every input
+
+(defn- master-keyer [db]
+  {:db db
+   :cache (volatile! {})})
+
+(defn- master-cached
+  [kx k f]
+  (let [cache (:cache kx)]
+    (if-let [[_ v] (find @cache k)]
+      v
+      (let [v (f)]
+        (vswap! cache assoc k v)
+        v))))
+
+(declare master-entity-key)
+
+(declare master-value-key)
+
+(defn- master-ref-attr?
+  [db attr]
+  (= :db.type/ref (get-in (:schema db) [attr :db/valueType])))
+
+(defn- master-identity-values
+  [kx e]
+  (master-cached kx [:identity-values e]
+                 (fn []
+                   (let [db (:db kx)]
+                     (->> (:schema db)
+                          (keep (fn [[attr props]]
+                                  (when (:db/unique props) attr)))
+                          (sort ats/compare-values)
+                          (some (fn [attr]
+                                  (when-let [vs (seq (map :v (ds/datoms db :eavt e attr)))]
+                                    [attr vs]))))))))
+
+(defn- master-key-edges
+  [kx e]
+  (let [db (:db kx)
+        [attr vs] (master-identity-values kx e)
+        props (get (:schema db) attr)]
+    (cond
+      (= :db.type/ref (:db/valueType props))
+      vs
+
+      (:db/tupleAttrs props)
+      (mapcat (fn [v]
+                (when (sequential? v)
+                  (keep (fn [[a x]]
+                          (when (and (some? x) (master-ref-attr? db a)) x))
+                        (map vector (:db/tupleAttrs props) v))))
+              vs)
+
+      :else nil)))
+
+(defn- master-reach
+  [kx e]
+  (master-cached kx [:reach e]
+                 (fn []
+                   (loop [todo [e]
+                          seen #{e}]
+                     (if-let [x (peek todo)]
+                       (let [new (remove seen (master-key-edges kx x))]
+                         (recur (into (pop todo) new) (into seen new)))
+                       seen)))))
+
+(defn- master-min-value
+  [kx attr vs seen]
+  (->> vs
+       (map (fn [v] [v (master-value-key kx attr v seen)]))
+       (sort (fn [[va ka] [vb kb]]
+               (let [c (ats/compare-values ka kb)]
+                 (if (zero? c) (ats/compare-values va vb) c))))
+       (first)))
+
+(defn- master-lookup-ref
+  [kx e]
+  (when-let [[attr vs] (master-identity-values kx e)]
+    [attr (first (master-min-value kx attr vs #{e}))]))
+
+(defn- master-value-key
+  [kx attr v seen]
+  (let [db (:db kx)
+        props (get (:schema db) attr)]
+    (cond
+      (= :db.type/ref (:db/valueType props))
+      (master-entity-key kx v seen)
+
+      (and (:db/tupleAttrs props) (sequential? v))
+      (mapv (fn [a x]
+              (if (and (some? x) (master-ref-attr? db a))
+                (master-entity-key kx x seen)
+                x))
+            (:db/tupleAttrs props) v)
+
+      :else v)))
+
+(defn- master-entity-key
+  [kx e seen]
+  (let [r (master-reach kx e)
+        seen-here (into #{} (filter r) seen)]
+    (master-cached kx [:entity-key e seen-here]
+                   (fn []
+                     (if (contains? seen-here e)
+                       e
+                       (if-let [[attr vs] (master-identity-values kx e)]
+                         [attr (second (master-min-value kx attr vs (conj seen-here e)))]
+                         e))))))
+
+;; random alias graphs: unique attrs in name order :g/a, :g/b (many-valued
+;; refs), :g/c (one ref), :g/name (scalar), :g/tid (tuple of the ref :g/tref
+;; and :g/tname); an entity's identity is the first it holds
+
+(def graph-schema
+  {:g/a {:db/valueType :db.type/ref
+         :db/unique :db.unique/identity
+         :db/cardinality :db.cardinality/many}
+   :g/b {:db/valueType :db.type/ref
+         :db/unique :db.unique/identity
+         :db/cardinality :db.cardinality/many}
+   :g/c {:db/valueType :db.type/ref
+         :db/unique :db.unique/identity}
+   :g/name {:db/unique :db.unique/identity}
+   :g/tref {:db/valueType :db.type/ref}
+   :g/tname {}
+   :g/tid {:db/valueType :db.type/tuple
+           :db/tupleAttrs [:g/tref :g/tname]
+           :db/unique :db.unique/identity}
+   :g/tag {}})
+
+(defn gen-alias-graph
+  "a seeded alias graph of 2-8 entities; acyclic (refs only to lower
+  entities) on odd seeds, cyclic (any entity, itself too) on even ones"
+  [seed]
+  (let [r (rng seed)
+        acyclic? (odd? seed)
+        n (+ 2 (rand-int! r 7))
+        db (ds/db-with (ds/empty-db graph-schema)
+                       (mapv (fn [k] {:db/id (- -1 k) :g/tag k}) (range n)))
+        eids (into {} (map (fn [d] [(:v d) (:e d)])) (ds/datoms db :aevt :g/tag))
+        targets (fn [k] (if acyclic? (range k) (range n)))
+        pick (fn [k] (let [ts (targets k)]
+                       (when (seq ts) (nth ts (rand-int! r (count ts))))))
+        [tx _used]
+        (reduce
+         (fn [[tx used] k]
+           (let [e (eids k)
+                 kind (rand-int! r 6)
+                 named? (zero? (rand-int! r 3))
+                 add-refs (fn [attr m]
+                            (reduce (fn [[tx used] _]
+                                      (let [t (pick k)]
+                                        (if (or (nil? t) (used [attr t]))
+                                          [tx used]
+                                          [(conj tx [:db/add e attr (eids t)])
+                                           (conj used [attr t])])))
+                                    [tx used]
+                                    (range m)))
+                 [tx used] (case kind
+                             0 [tx used]
+                             1 [(conj tx [:db/add e :g/name (str "n" k)]) used]
+                             2 (add-refs :g/a (inc (rand-int! r 3)))
+                             3 (add-refs :g/b (inc (rand-int! r 2)))
+                             4 (add-refs :g/c 1)
+                             5 (let [t (pick k)
+                                     tname (str "t" (rand-int! r 2))]
+                                 (if (or (nil? t) (used [:g/tid t tname]))
+                                   [tx used]
+                                   [(conj tx
+                                          [:db/add e :g/tref (eids t)]
+                                          [:db/add e :g/tname tname])
+                                    (conj used [:g/tid t tname])])))]
+             [(cond-> tx
+                (and named? (not= 1 kind)) (conj [:db/add e :g/name (str "n" k)]))
+              used]))
+         [[] #{}]
+         (range n))]
+    {:seed seed
+     :acyclic? acyclic?
+     :db (ds/db-with db tx)
+     :entities (mapv eids (range n))
+     :probe (fn [] (eids (rand-int! r n)))}))
+
+(def key-comparison-seeds (range 1 301))
+
+(deftest key-oracle-comparison-test
+  ;; one keyer per graph and per side, queried in one order, so cached keys
+  ;; computed under one path are reused under others
+  (doseq [seed key-comparison-seeds
+          :let [{:keys [db entities probe acyclic?]} (gen-alias-graph seed)
+                kx (#'ats/keyer db)
+                mx (master-keyer db)
+                msg (str "seed " seed (if acyclic? ", acyclic" ", cyclic"))]
+          e entities
+          :let [x (probe)]]
+    (is (= (master-entity-key mx e #{}) (#'ats/entity-key kx e #{})) msg)
+    (is (= (master-entity-key mx e #{x}) (#'ats/entity-key kx e #{x})) msg)
+    (is (= (master-lookup-ref mx e) (#'ats/lookup-ref kx e)) msg)))
+
+(defn- now-ms []
+  #?(:clj (/ (System/nanoTime) 1e6)
+     :cljs (js/Date.now)))
+
+(deftest cyclic-alias-graph-time-test
+  ;; the review's fixture: 16 layers of targets, each layer's two targets
+  ;; naming both of the layer below through :alias/left or :alias/right, over
+  ;; leaves A and B; leaf A's :alias/back to the top left target closes a
+  ;; cycle through every layer. the released key function took seconds here
+  (let [unique-id {:db/unique :db.unique/identity}
+        unique-ref (assoc unique-id :db/valueType :db.type/ref)
+        many-ref (assoc unique-ref :db/cardinality :db.cardinality/many)
+        schema {:alias/left many-ref
+                :alias/right many-ref
+                :alias/back unique-ref
+                :child/id unique-ref
+                :leaf/name unique-id}
+        leaves (ds/with (ds/empty-db schema)
+                        [{:db/id -1 :leaf/name "A"} {:db/id -2 :leaf/name "B"}])
+        [db targets] (reduce (fn [[db targets] _]
+                               (let [r (ds/with db [{:db/id -1 :alias/left targets}
+                                                    {:db/id -2 :alias/right targets}])]
+                                 [(:db-after r) (mapv (:tempids r) [-1 -2])]))
+                             [(:db-after leaves) (mapv (:tempids leaves) [-1 -2])]
+                             (range 16))
+        root (first targets)
+        db (ds/db-with db [[:db/add [:leaf/name "A"] :alias/back root]
+                           {:child/id root :i 7}])
+        start (now-ms)
+        expansion (ats/renumber-series db [:sy/renumber-series :child/id :i])
+        ms (- (now-ms) start)]
+    (println "cyclic alias graph, 16 layers:" (count (ds/datoms db :eavt)) "datoms,"
+             (long ms) "ms")
+    (is (= [[:db/add [:child/id root] :i 0]] expansion))
+    (is (< ms 1000))))

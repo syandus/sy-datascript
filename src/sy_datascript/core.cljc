@@ -2,7 +2,9 @@
   (:require
    [clojure.math :refer [floor]]
    [com.rpl.specter :as sp :refer [setval srange before-index ALL NONE]]
-   [datascript.core :as ds]))
+   [datascript.core :as ds]
+   [sy-datascript.apply-time-guards :as atg]
+   [sy-datascript.apply-time-series :as ats]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -262,6 +264,258 @@
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(declare eval-ops-loop)
+
+(def ^:private entity-position-ops
+  #{:db/add :db/retract
+    :db.fn/retractAttribute :db/retractAttribute
+    :db.fn/retractEntity :db/retractEntity
+    :db.fn/cas :db/cas})
+
+(defn- explicit-tempid? [x]
+  (or (string? x)
+      (and (number? x) (neg? x))))
+
+(defn- ref-attr? [schema a]
+  (= :db.type/ref (get-in schema [a :db/valueType])))
+
+(defn- reverse-ref-attr?
+  "True for :ns/_name when :ns/name is a ref attr."
+  [schema a]
+  (and (keyword? a)
+       (= "_" (subs (name a) 0 (min 1 (count (name a)))))
+       (ref-attr? schema (keyword (namespace a) (subs (name a) 1)))))
+
+(defn- identity-attr? [schema a]
+  (= :db.unique/identity (get-in schema [a :db/unique])))
+
+(defn- ref-values
+  "The values `v` of ref attr `a` stands for in a tx map, split as datascript
+  splits them: a collection under a cardinality-many or reverse attr is many
+  values unless it is a two-element lookup ref on an identity attr."
+  [schema a v]
+  (if (and (or (reverse-ref-attr? schema a)
+               (= :db.cardinality/many (get-in schema [a :db/cardinality])))
+           (coll? v)
+           (not (map? v))
+           (not (and (= 2 (count v))
+                     (identity-attr? schema (first v)))))
+    v
+    [v]))
+
+(defn- tempid-scan-txs
+  "The txs and tx maps a :sy/* op carries, which the tempid check visits."
+  [tx]
+  (case (first tx)
+    :sy/sequence (rest tx)
+    (:sy/if-values :sy/compare-and-swap) (drop 4 tx)
+    (:sy/only-if-exists :sy/new-item-in-series) [(nth tx 3 nil)]
+    :sy/new-item-in-parented-series [(nth tx 5 nil)]
+    :sy/add-time-in-seconds [(nth tx 2 nil)]
+    nil))
+
+(defn- tx-tempids
+  "The explicit tempids in tx `x`: a string or negative id as a map's :db/id,
+  in an op's entity position, or as a value of a ref or reverse ref attr in a
+  map (nested entity maps too) or a :db/add. A list or vector value is a
+  lookup ref, never a tempid; values of other attrs are data and not scanned."
+  [schema x]
+  (cond
+    (map? x)
+    (concat
+     (when (explicit-tempid? (:db/id x)) [(:db/id x)])
+     (mapcat (fn [[a v]]
+               (when (or (ref-attr? schema a) (reverse-ref-attr? schema a))
+                 (mapcat (fn [v]
+                           (cond
+                             (map? v) (tx-tempids schema v)
+                             (explicit-tempid? v) [v]
+                             :else nil))
+                         (ref-values schema a v))))
+             (dissoc x :db/id)))
+
+    (and (vector? x) (contains? entity-position-ops (first x)))
+    (concat
+     (when (explicit-tempid? (second x)) [(second x)])
+     (let [a (nth x 2 nil)
+           v (nth x 3 nil)]
+       (when (and (= :db/add (first x))
+                  (or (ref-attr? schema a) (reverse-ref-attr? schema a))
+                  (explicit-tempid? v))
+         [v])))
+
+    (vector? x)
+    (mapcat (fn [tx] (tx-tempids schema tx)) (tempid-scan-txs x))
+
+    :else nil))
+
+(defn- assert-no-tempids-in-sequence
+  "Throws when `tx` holds an explicit tempid (see tx-tempids)."
+  [schema tx]
+  (when-let [tempid (first (tx-tempids schema tx))]
+    (throw (ex-info "Explicit tempids are not allowed inside :sy/sequence"
+                    {:type :sy-datascript/tempid-in-sequence
+                     :tempid tempid
+                     :tx tx}))))
+
+(defn- value-rank [x]
+  (cond
+    (nil? x) 0
+    (boolean? x) 1
+    (number? x) 2
+    (string? x) 3
+    (keyword? x) 4
+    (symbol? x) 5
+    (uuid? x) 6
+    (inst? x) 7
+    (sequential? x) 8
+    :else 9))
+
+(defn- value-compare
+  "Total order on datom values that is the same on clj and cljs."
+  [x y]
+  (let [rx (value-rank x)
+        ry (value-rank y)]
+    (if (not= rx ry)
+      (compare rx ry)
+      (case rx
+        6 (compare (str x) (str y))
+        7 (compare (inst-ms x) (inst-ms y))
+        8 (let [c (compare (count x) (count y))]
+            (if (not= 0 c)
+              c
+              (or (some (fn [[a b]]
+                          (let [c (value-compare a b)]
+                            (when (not= 0 c) c)))
+                        (map vector x y))
+                  0)))
+        9 (compare (pr-str x) (pr-str y))
+        (compare x y)))))
+
+(defn- net-datom
+  "Folds one tx-report datom into `changes`, a map of [e a v] to added?. A
+  datom that returns to its state in the starting db leaves the map."
+  [changes datom]
+  (let [k [(:e datom) (:a datom) (:v datom)]
+        added (:added datom)]
+    (if (contains? changes k)
+      (if (= added (get changes k))
+        changes
+        (dissoc changes k))
+      (assoc changes k added))))
+
+(defn- identity-rank
+  "How an identity attr ranks for naming an entity: 0 a scalar value, 1 a
+  composite tuple, 2 a ref; nil when `a` is not a :db.unique/identity attr."
+  [schema a]
+  (let [props (get schema a)]
+    (when (= :db.unique/identity (:db/unique props))
+      (cond
+        (contains? props :db/tupleAttrs) 1
+        (= :db.type/ref (:db/valueType props)) 2
+        :else 0))))
+
+(defn- has-datoms? [db e]
+  (some? (first (ds/datoms db :eavt e))))
+
+(defn- anonymous-entity! [db-after e]
+  (throw (ex-info "An entity created inside :sy/sequence needs a :db.unique/identity attribute"
+                  {:type :sy-datascript/anonymous-entity-in-sequence
+                   :entity (into {} (map (juxt :a :v)) (ds/datoms db-after :eavt e))})))
+
+(defn- sequence-keys
+  "Returns (key-of e), the value that names entity e in a sequence's output
+  and orders it. An entity with datoms in `db` (it existed): its naming
+  identity [attr value] there, else its eid, which is the same on every copy of
+  one db. An entity with datoms only in `db-after` (created inside the
+  sequence): \"sy.sequence/\" plus its naming identity, else it throws. An
+  entity with no datoms in either: its eid. The naming identity is a scalar
+  identity attr, then a composite tuple, then a ref whose value is written as
+  the target's own key."
+  [db db-after]
+  (let [schema (:schema db)
+        *cache (volatile! {})
+        naming-identity
+        (fn [key-of db* e visiting]
+          (when-let [[rank a v]
+                     (->> (ds/datoms db* :eavt e)
+                          (keep (fn [d]
+                                  (when-let [rank (identity-rank schema (:a d))]
+                                    [rank (:a d) (:v d)])))
+                          (sort-by (fn [[rank a _v]] [rank a]))
+                          (first))]
+            [a (case rank
+                 ;; a ref, alone or as a tuple component, is written as its
+                 ;; target's key
+                 2 (key-of v (conj visiting e))
+                 1 (mapv (fn [component-attr component]
+                           (if (and (some? component) (ref-attr? schema component-attr))
+                             (key-of component (conj visiting e))
+                             component))
+                         (get-in schema [a :db/tupleAttrs])
+                         v)
+                 v)]))
+        key-of
+        (fn key-of [e visiting]
+          (if-let [k (get @*cache e)]
+            k
+            (let [existed? (has-datoms? db e)
+                  created? (and (not existed?) (has-datoms? db-after e))]
+              (if (contains? visiting e)
+                ;; a cycle of ref identities: only existing entities fall back
+                (if created? (anonymous-entity! db-after e) e)
+                (let [k (cond
+                          existed?
+                          (or (naming-identity key-of db e visiting) e)
+
+                          created?
+                          (if-let [ident (naming-identity key-of db-after e visiting)]
+                            (str "sy.sequence/" (pr-str ident))
+                            (anonymous-entity! db-after e))
+
+                          :else e)]
+                  (vswap! *cache assoc e k)
+                  k)))))]
+    (fn [e] (key-of e #{}))))
+
+(defn sequence-op
+  "[:sy/sequence & txs]: applies each tx on the db-after of the ones before
+  it and returns the net datoms that take `db` to the final db: retracts, then
+  adds, each ordered by attr, value and entity, refs and entities by their
+  value key (see sequence-keys)."
+  [db [_op & txs]]
+  (let [schema (:schema db)
+        [db-after changes]
+        (reduce
+         (fn [[db* changes] tx]
+           (assert-no-tempids-in-sequence schema tx)
+           (let [report (ds/with db* (eval-ops-loop db* [tx]))]
+             [(:db-after report)
+              (reduce net-datom changes (:tx-data report))]))
+         [db {}]
+         txs)
+        ref? (fn [a] (ref-attr? schema a))
+        derived? (fn [a] (contains? (get schema a) :db/tupleAttrs))
+        key-of (sequence-keys db db-after)
+        name-of (fn [e]
+                  (let [k (key-of e)]
+                    (if (string? k) k e)))
+        rows (->> changes
+                  (remove (fn [[[_e a _v] _added]] (derived? a)))
+                  (map (fn [[[e a v] added]]
+                         {:added added
+                          :tx [(if added :db/add :db/retract)
+                               (name-of e) a (if (ref? a) (name-of v) v)]
+                          :sort-key [a (if (ref? a) (key-of v) v) (key-of e)]}))
+                  (sort (fn [r1 r2]
+                          (let [c (compare (:added r1) (:added r2))]
+                            (if (not= 0 c)
+                              c
+                              (value-compare (:sort-key r1) (:sort-key r2)))))))]
+    (mapv :tx rows)))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
 (defn eval-tx [db tx]
   (cond
     (map? tx) [tx]
@@ -285,6 +539,16 @@
 
         :sy/add-time-in-seconds (add-time-in-seconds db tx)
 
+        :sy/sequence (sequence-op db tx)
+
+        :sy/detach-everywhere (ats/detach-everywhere db tx)
+        :sy/renumber-series (ats/renumber-series db tx)
+        :sy/renumber-children (ats/renumber-children db tx)
+        :sy/retract-attr-of-children (ats/retract-attr-of-children db tx)
+
+        :sy/retract-owned-content (atg/retract-owned-content db tx)
+        :sy/if-values (atg/if-values db tx)
+
         [tx]))
     :else [tx]))
 
@@ -305,7 +569,17 @@
            :sy/insert-item-into-parented-series
            :sy/remove-item-in-parented-series
 
-           :sy/add-time-in-seconds})
+           :sy/add-time-in-seconds
+
+           :sy/sequence
+
+           :sy/detach-everywhere
+           :sy/renumber-series
+           :sy/renumber-children
+           :sy/retract-attr-of-children
+
+           :sy/retract-owned-content
+           :sy/if-values})
 
 (defn sy-op? [tx]
   (cond
@@ -313,14 +587,53 @@
     (vector? tx) (let [[op] tx]
                    (contains? ops op))))
 
-(defn series-targets
+(def ^:private apply-time-ops
+  #{:sy/sequence
+    :sy/detach-everywhere
+    :sy/renumber-series
+    :sy/renumber-children
+    :sy/retract-attr-of-children
+    :sy/retract-owned-content
+    :sy/if-values})
+
+(defn- inner-txs
+  "The txs an op carries to apply later, or nil."
   [tx]
   (when (vector? tx)
-    (let [[op] tx]
+    (case (first tx)
+      :sy/sequence (rest tx)
+      (:sy/if-values :sy/compare-and-swap) (drop 4 tx)
+      :sy/only-if-exists (when (< 3 (count tx)) [(nth tx 3)])
+      nil)))
+
+(defn- holds-apply-time-op?
+  "True when `tx`, or a tx it carries at any depth, is an apply-time op."
+  [tx]
+  (and (vector? tx)
+       (or (contains? apply-time-ops (first tx))
+           (boolean (some holds-apply-time-op? (inner-txs tx))))))
+
+(declare series-targets*)
+
+(defn series-targets
+  "The series `tx` reads and writes. `[:parented-any parent-child-attr id-attr
+  index-attr]` stands for that series under any parent. With `guarded?`, the
+  txs that :sy/compare-and-swap and :sy/only-if-exists carry count too; the
+  check sets it only for a batch that holds an apply-time op, so batches of
+  the older ops keep their result."
+  ([tx] (series-targets* tx false))
+  ([tx guarded?] (series-targets* tx guarded?)))
+
+(defn- series-targets*
+  [tx guarded?]
+  (when (vector? tx)
+    (let [[op] tx
+          carried (fn [] (vec (distinct (mapcat #(series-targets* % guarded?) (inner-txs tx)))))]
       (case op
         (:sy/new-item-in-series
          :sy/reorder-item-in-series
-         :sy/delete-item-in-series)
+         :sy/delete-item-in-series
+         :sy/renumber-series)
         (let [[_op id-attr index-attr] tx]
           [[:series id-attr index-attr]])
 
@@ -328,7 +641,8 @@
          :sy/reorder-item-in-parented-series
          :sy/delete-item-in-parented-series
          :sy/insert-item-into-parented-series
-         :sy/remove-item-in-parented-series)
+         :sy/remove-item-in-parented-series
+         :sy/renumber-children)
         (let [[_op parent-lookup-ref parent-child-attr id-attr index-attr] tx]
           [[:parented parent-lookup-ref parent-child-attr id-attr index-attr]])
 
@@ -338,11 +652,34 @@
           (distinct [[:parented src-parent-lookup-ref parent-child-attr id-attr index-attr]
                      [:parented dst-parent-lookup-ref parent-child-attr id-attr index-attr]]))
 
+        :sy/detach-everywhere
+        (let [[_op parent-child-attr id-attr index-attr] tx]
+          [[:parented-any parent-child-attr id-attr index-attr]])
+
+        ;; elements of one sequence are separate batches, so the sequence
+        ;; only claims the union of what they touch; a guard claims what it
+        ;; may apply
+        (:sy/sequence :sy/if-values)
+        (carried)
+
+        (:sy/compare-and-swap :sy/only-if-exists)
+        (when guarded? (carried))
+
         nil))))
+
+(defn- parented-any-target
+  "The [:parented-any ...] target a parented or parented-any target falls under."
+  [target]
+  (case (first target)
+    :parented (let [[_ _parent-lookup-ref parent-child-attr id-attr index-attr] target]
+                [:parented-any parent-child-attr id-attr index-attr])
+    :parented-any target
+    nil))
 
 (defn assert-safe-series-batch
   [tx-data]
-  (let [by-target
+  (let [guarded? (boolean (some holds-apply-time-op? tx-data))
+        by-target
         (reduce
          (fn [acc [tx-index tx]]
            (reduce
@@ -352,13 +689,37 @@
                        :op (first tx)
                        :tx tx}))
             acc
-            (series-targets tx)))
+            (series-targets tx guarded?)))
          {}
          (map-indexed vector tx-data))]
     (when-let [[target ops] (->> by-target
                                  (filter (fn [[_target ops]]
                                            (< 1 (count ops))))
                                  (first))]
+      (throw (ex-info "Unsafe batched sy-datascript series operations"
+                      {:type :sy-datascript/unsafe-series-batch
+                       :target target
+                       :ops ops})))
+    ;; a [:parented-any ...] target conflicts with every other op on that
+    ;; series under any parent
+    (when-let [[target ops]
+               (->> (keys by-target)
+                    (filter (fn [target] (= :parented-any (first target))))
+                    (sort-by pr-str)
+                    (keep (fn [wildcard]
+                            (let [ops (->> by-target
+                                           (filter (fn [[target _ops]]
+                                                     (= wildcard (parented-any-target target))))
+                                           (mapcat second)
+                                           (sort-by :tx-index)
+                                           (reduce (fn [acc op]
+                                                     (if (= (:tx-index (peek acc)) (:tx-index op))
+                                                       acc
+                                                       (conj acc op)))
+                                                   []))]
+                              (when (< 1 (count ops))
+                                [wildcard ops]))))
+                    (first))]
       (throw (ex-info "Unsafe batched sy-datascript series operations"
                       {:type :sy-datascript/unsafe-series-batch
                        :target target

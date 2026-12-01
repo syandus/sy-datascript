@@ -3,6 +3,7 @@
    [clojure.math :refer [floor]]
    [com.rpl.specter :as sp :refer [setval srange before-index ALL NONE]]
    [datascript.core :as ds]
+   [datascript.db :as db]
    [sy-datascript.apply-time-guards :as atg]
    [sy-datascript.apply-time-series :as ats]))
 
@@ -18,21 +19,60 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (defn get-parented-series
-  "Returns a seq of [\"UUID string\" index-number]"
+  "Returns a seq of [\"UUID string\" index-number]
+
+   The set the query below returns, built in the same order so that it
+   iterates alike (callers sort it with the stable sort-by second): every
+   entity whose parent-id-attr equals parent-id-value is a parent; each child
+   with both id-attr and index-attr gives every [id index] combination.
+
+   Reads the parents through datascript's own search for that clause (:avet
+   when parent-id-attr is indexed), then each parent's and child's datoms
+   through :eavt, so it costs the children's datoms, not the module's. The
+   query joins as follows, and the order here follows it: children by eid,
+   then index values in index order, then id values in reverse index order
+   (its hash join walks the earlier relation's matches newest first).
+
+   Inputs the query treats specially run the query itself: a source that is
+   not a datascript db (the query reads a collection of tuples); a nil or
+   false argument, which it leaves unbound; a parent-child-attr that is not a
+   ref; a ref parent-id-attr with a value that is not an entity id, which it
+   resolves; a child ref value that is not an integer (2.0 is not entity 2 to
+   the query's join, though it is to an :eavt lookup on the JVM)."
   [db parent-id-attr parent-id-value parent-child-attr
    id-attr index-attr]
-  (ds/q '[:find ?item-uuid ?i
-          :in $
-          ?parent-id-attr ?parent-id-value
-          ?parent-child-attr ?id-attr ?index-attr
-          :where
-          [?parent ?parent-id-attr ?parent-id-value]
-          [?parent ?parent-child-attr ?child]
-          [?child ?id-attr ?item-uuid]
-          [?child ?index-attr ?i]]
-        db
-        parent-id-attr parent-id-value parent-child-attr
-        id-attr index-attr))
+  (or
+   (when (and (ds/db? db)
+              parent-id-attr parent-id-value parent-child-attr id-attr index-attr
+              (db/ref? db parent-child-attr)
+              (or (number? parent-id-value)
+                  (not (db/ref? db parent-id-attr))))
+     (let [parents (->> (db/-search db [nil parent-id-attr parent-id-value])
+                        (filter #(= parent-id-value (:v %)))
+                        (map :e))
+           children (into []
+                          (mapcat (fn [p] (map :v (db/-search db [p parent-child-attr]))))
+                          parents)]
+       (when (every? int? children)
+         (into #{}
+               (for [c (into (sorted-set) children)
+                     :let [ids (map :v (db/-search db [c id-attr]))]
+                     :when (seq ids)
+                     i (map :v (db/-search db [c index-attr]))
+                     id (reverse ids)]
+                 [id i])))))
+   (ds/q '[:find ?item-uuid ?i
+           :in $
+           ?parent-id-attr ?parent-id-value
+           ?parent-child-attr ?id-attr ?index-attr
+           :where
+           [?parent ?parent-id-attr ?parent-id-value]
+           [?parent ?parent-child-attr ?child]
+           [?child ?id-attr ?item-uuid]
+           [?child ?index-attr ?i]]
+         db
+         parent-id-attr parent-id-value parent-child-attr
+         id-attr index-attr)))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

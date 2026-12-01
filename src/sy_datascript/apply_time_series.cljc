@@ -240,11 +240,29 @@
   [kx id-attr id]
   (value-key kx id-attr id #{}))
 
+(defn- assert-children-have-ids
+  "throws :sy-datascript/child-without-id when parent p holds, through
+  parent-child-attr, a child with no id-attr value: such a child cannot be
+  ordered or named, and leaving it out would leave its index colliding with a
+  renumbered sibling's"
+  [db p parent-child-attr id-attr]
+  (when-let [c (->> (ds/datoms db :eavt p parent-child-attr)
+                    (map :v)
+                    (remove (fn [c] (some? (attr-value db c id-attr))))
+                    (first))]
+    (throw (ex-info "A child in an apply-time series op has no id"
+                    {:type :sy-datascript/child-without-id
+                     :parent p
+                     :child c
+                     :parent-child-attr parent-child-attr
+                     :id-attr id-attr}))))
+
 (defn- children
-  "parent p's children holding id-attr, as [{:e :id :key :index}] ordered by
-  (index, id), a ref id by its target's entity-key; children with no id-attr
-  value are left out"
+  "parent p's children, as [{:e :id :key :index}] ordered by (index, id), a
+  ref id by its target's entity-key; throws :sy-datascript/child-without-id
+  when one has no id-attr value"
   [kx p parent-child-attr id-attr index-attr]
+  (assert-children-have-ids (:db kx) p parent-child-attr id-attr)
   (let [db (:db kx)]
     (->> (ds/datoms db :eavt p parent-child-attr)
          (keep (fn [d]
@@ -309,7 +327,10 @@
   contiguous in two series; that data is already inconsistent and this op
   does not repair it. The output stays deterministic: each visited parent is
   renumbered in value order, the last visited parent's index wins for a child
-  shared among them, and a parent not visited is not renumbered."
+  shared among them, and a parent not visited is not renumbered.
+
+  Throws :sy-datascript/child-without-id when a parent holding the child
+  holds another child with no id-attr value."
   [db [_op parent-child-attr id-attr index-attr id]]
   (let [kx (keyer db)
         child-ref [id-attr id]
@@ -358,7 +379,8 @@
 
 (defn renumber-children
   "[:sy/renumber-children parent-ref parent-child-attr id-attr index-attr]:
-  the parent's children renumbered 0..n-1 by (index, id)"
+  the parent's children renumbered 0..n-1 by (index, id); throws
+  :sy-datascript/child-without-id when one has no id-attr value"
   [db [_op parent-ref parent-child-attr id-attr index-attr]]
   (if-let [p (resolve-entity db parent-ref)]
     (->> (children (keyer db) p parent-child-attr id-attr index-attr)
@@ -369,11 +391,13 @@
 
 (defn retract-attr-of-children
   "[:sy/retract-attr-of-children parent-ref parent-child-attr id-attr attr]:
-  retracts attr from every child of the parent holding id-attr, ordered by id,
-  a ref id by its target's entity-key"
+  retracts attr from every child of the parent, ordered by id, a ref id by its
+  target's entity-key; throws :sy-datascript/child-without-id when one has no
+  id-attr value"
   [db [_op parent-ref parent-child-attr id-attr attr]]
   (if-let [p (resolve-entity db parent-ref)]
-    (->> (ds/datoms db :eavt p parent-child-attr)
+    (->> (do (assert-children-have-ids db p parent-child-attr id-attr)
+             (ds/datoms db :eavt p parent-child-attr))
          (keep (fn [d] (attr-value db (:v d) id-attr)))
          (map (let [kx (keyer db)]
                 (fn [id] {:key (id-key kx id-attr id) :id id})))

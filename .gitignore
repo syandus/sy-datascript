@@ -12,3 +12,6 @@
 .cache
 /.clj-kondo/rewrite-clj/
 /.calva/output-window/output.calva-repl
+
+# test builds
+/out

@@ -1,7 +1,7 @@
 current_dir := $(shell pwd)
 name := sy-datascript
 
-.PHONY: all
+.PHONY: all test test-clj test-node
 
 upgrade-node-deep-deps:
 	rm -rf node_modules
@@ -18,3 +18,13 @@ watch:
 
 repl:
 	node ./sy-datascript.js
+
+test: test-clj test-node
+
+test-clj:
+	clojure -M:sy-datascript -m test.runner
+
+test-node:
+	clojure -M:sy-datascript -m test.runner --check
+	./node_modules/.bin/shadow-cljs compile test
+	node out/test.js

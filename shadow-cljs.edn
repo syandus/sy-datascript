@@ -16,4 +16,11 @@
                                 :source-map-detail-level :all}}
 
    :output-dir "./"
-   :output-to "./sy-datascript.js"}}}
+   :output-to "./sy-datascript.js"}
+
+  :test
+  {:target :node-test
+   :ns-regexp "^test\\."
+   :autorun false
+   :output-dir "out/test"
+   :output-to "out/test.js"}}}

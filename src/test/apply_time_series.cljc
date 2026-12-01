@@ -9,23 +9,45 @@
   {:parent/uuid {:db/unique :db.unique/identity}
    :parent/child {:db/valueType :db.type/ref
                   :db/cardinality :db.cardinality/many}
-   :child/uuid {:db/unique :db.unique/identity}})
+   :child/uuid {:db/unique :db.unique/identity}
+   ;; a ref-valued child id: the child is named by its target
+   :child/ref {:db/valueType :db.type/ref
+               :db/unique :db.unique/identity}
+   :target/name {:db/unique :db.unique/identity}
+   ;; a target named only by its aliases: a many-valued unique ref to leaves
+   :target/alias {:db/valueType :db.type/ref
+                  :db/unique :db.unique/identity
+                  :db/cardinality :db.cardinality/many}
+   :leaf/name {:db/unique :db.unique/identity}})
 
 ;; every fixture entity holds exactly one of these; :parent/name and :child/tag
 ;; are not unique, so such entities have no lookup ref
-(def identity-attrs [:parent/uuid :parent/name :child/uuid :child/tag])
+(def identity-attrs [:parent/uuid :parent/name :child/uuid :child/ref :child/tag
+                     :target/name :target/alias :leaf/name])
+
+(def child-id-attrs #{:child/uuid :child/ref})
 
 (defn attr-value
   [db e attr]
   (:v (first (ds/datoms db :eavt e attr))))
 
 (defn identity-of
+  "[attr value] naming e; a :child/ref value as its target's identity, and a
+  target's :target/alias as the set of its leaves' identities"
   [db e]
-  (some (fn [a] (when-some [v (attr-value db e a)] [a v])) identity-attrs))
+  (some (fn [a]
+          (if (= :target/alias a)
+            (when-let [datoms (seq (ds/datoms db :eavt e a))]
+              [a (set (map #(identity-of db (:v %)) datoms))])
+            (when-some [v (attr-value db e a)]
+              [a (if (= :child/ref a) (identity-of db v) v)])))
+        identity-attrs))
 
 (defn eid-of
+  "the entity holding [a v]; a vector v is an identity, resolved first"
   [db [a v]]
-  (some (fn [d] (when (= v (:v d)) (:e d))) (ds/datoms db :aevt a)))
+  (when-some [v (if (vector? v) (eid-of db v) v)]
+    (some (fn [d] (when (= v (:v d)) (:e d))) (ds/datoms db :aevt a))))
 
 (defn db-value
   "the db by value: identity -> set of [attr value], refs as identities"
@@ -36,26 +58,30 @@
               [(identity-of db e)
                (->> datoms
                     (map (fn [d]
-                           [(:a d) (if (= :parent/child (:a d))
+                           [(:a d) (if (#{:parent/child :child/ref :target/alias} (:a d))
                                      (identity-of db (:v d))
                                      (:v d))]))
                     (set))]))
        (into {})))
 
 (defn normalize
-  "replaces an entity id in entity position by that entity's identity"
+  "replaces an entity id in entity position by that entity's identity, and the
+  target id in a [:child/ref id] lookup ref by the target's identity"
   [db expansion]
-  (mapv (fn [[op e & more :as tx]]
-          (if (number? e)
-            (into [op (identity-of db e)] more)
-            tx))
-        expansion))
+  (let [ref-lookup (fn [x]
+                     (if (and (vector? x) (= :child/ref (first x)) (number? (second x)))
+                       [:child/ref (identity-of db (second x))]
+                       x))]
+    (mapv (fn [[op e & more]]
+            (into [op (if (number? e) (identity-of db e) (ref-lookup e))]
+                  (map ref-lookup more)))
+          expansion)))
 
 (defn children-indexes
   [db p]
   (->> (ds/datoms db :eavt p :parent/child)
        (keep (fn [d]
-               (when (some? (attr-value db (:v d) :child/uuid))
+               (when (some #(some? (attr-value db (:v d) %)) child-id-attrs)
                  (attr-value db (:v d) :i))))
        (sort)))
 
@@ -300,6 +326,196 @@
     (is (= ["A" "B"] (emitted (build ["A" "B"]))))
     (is (= ["A" "B"] (emitted (build ["B" "A"]))))))
 
+;; a ref-valued child id orders by its target's value, not the target's
+;; entity id: X at 0, A and B tied at 7, the targets A and B allocated in
+;; either order
+(deftest ref-valued-child-id-order-test
+  (let [schema {:parent/uuid {:db/unique :db.unique/identity}
+                :parent/child {:db/valueType :db.type/ref
+                               :db/cardinality :db.cardinality/many}
+                :target/id {:db/unique :db.unique/identity}
+                :child/id {:db/valueType :db.type/ref
+                           :db/unique :db.unique/identity}}
+        build (fn [target-order]
+                (-> (ds/empty-db schema)
+                    (ds/db-with (mapv (fn [t] {:target/id t}) target-order))
+                    (ds/db-with [{:target/id "X"}])
+                    (ds/db-with [{:child/id [:target/id "X"] :i 0}
+                                 {:child/id [:target/id "A"] :i 7}
+                                 {:child/id [:target/id "B"] :i 7}])
+                    (ds/db-with [{:parent/uuid "P"
+                                  :parent/child [[:child/id [:target/id "X"]]
+                                                 [:child/id [:target/id "A"]]
+                                                 [:child/id [:target/id "B"]]]}])))
+        indexes (fn [db]
+                  (->> (ds/q '[:find ?tid ?i
+                               :where
+                               [?p :parent/uuid "P"]
+                               [?p :parent/child ?c]
+                               [?c :child/id ?t]
+                               [?t :target/id ?tid]
+                               [?c :i ?i]]
+                             db)
+                       (sort-by second)
+                       (vec)))
+        detach (fn [db]
+                 (ds/db-with db (ats/detach-everywhere
+                                 db [:sy/detach-everywhere :parent/child :child/id :i
+                                     (ds/entid db [:target/id "X"])])))
+        renumber (fn [db]
+                   (let [db (ds/db-with db [[:db/retract [:parent/uuid "P"] :parent/child
+                                             [:child/id (ds/entid db [:target/id "X"])]]])]
+                     (ds/db-with db (ats/renumber-children
+                                     db [:sy/renumber-children [:parent/uuid "P"]
+                                         :parent/child :child/id :i]))))]
+    (doseq [order [["A" "B"] ["B" "A"]]]
+      (testing (str "targets allocated " order)
+        (is (= [["A" 0] ["B" 1]] (indexes (detach (build order)))))
+        (is (= [["A" 0] ["B" 1]] (indexes (renumber (build order)))))))))
+
+(deftest multivalued-target-key-order-test
+  ;; a target named by a many-valued unique ref sorts by its smallest alias
+  ;; by value: {A, Z} before {M}, whatever order the leaves were allocated in
+  (let [schema {:leaf/name {:db/unique :db.unique/identity}
+                :target/tag {}
+                :target/alias {:db/valueType :db.type/ref
+                               :db/unique :db.unique/identity
+                               :db/cardinality :db.cardinality/many}
+                :child/id {:db/valueType :db.type/ref
+                           :db/unique :db.unique/identity}
+                :parent/id {:db/unique :db.unique/identity}
+                :parent/children {:db/valueType :db.type/ref
+                                  :db/cardinality :db.cardinality/many}}
+        result (fn [leaf-order]
+                 (let [db (ds/db-with (ds/empty-db schema)
+                                      (mapv (fn [n] {:leaf/name n}) leaf-order))
+                       leaf #(ds/entid db [:leaf/name %])
+                       db (ds/db-with db [{:db/id -1 :target/tag "first"
+                                           :target/alias [(leaf "A") (leaf "Z")]}
+                                          {:db/id -2 :target/tag "second"
+                                           :target/alias [(leaf "M")]}
+                                          {:parent/id "P"
+                                           :parent/children [{:child/id -1 :i 7}
+                                                             {:child/id -2 :i 7}]}])
+                       db-after (ds/db-with
+                                 db (ats/renumber-children
+                                     db [:sy/renumber-children [:parent/id "P"]
+                                         :parent/children :child/id :i]))]
+                   (->> (ds/q '[:find ?tag ?i
+                                :where
+                                [?c :child/id ?target]
+                                [?target :target/tag ?tag]
+                                [?c :i ?i]]
+                              db-after)
+                        (sort)
+                        (vec))))]
+    (is (= [["first" 0] ["second" 1]] (result ["A" "M" "Z"])))
+    (is (= [["first" 0] ["second" 1]] (result ["Z" "M" "A"])))))
+
+(deftest tuple-ref-child-id-order-test
+  ;; a composite tuple id with a ref component orders by the target's value:
+  ;; children sharing name "same" and index 7 sort A before B, whichever
+  ;; target was allocated first
+  (let [schema {:parent/uuid {:db/unique :db.unique/identity}
+                :parent/child {:db/valueType :db.type/ref
+                               :db/cardinality :db.cardinality/many}
+                :target/id {:db/unique :db.unique/identity}
+                :child/target {:db/valueType :db.type/ref}
+                :child/name {}
+                :child/tid {:db/valueType :db.type/tuple
+                            :db/tupleAttrs [:child/target :child/name]
+                            :db/unique :db.unique/identity}}
+        build (fn [target-order]
+                (let [db (ds/db-with (ds/empty-db schema)
+                                     (mapv (fn [t] {:target/id t}) target-order))]
+                  (ds/db-with db [{:db/id -1 :child/target [:target/id "A"]
+                                   :child/name "same" :i 7}
+                                  {:db/id -2 :child/target [:target/id "B"]
+                                   :child/name "same" :i 7}
+                                  {:parent/uuid "P" :parent/child [-1 -2]}])))
+        targets (fn [db expansion]
+                  (mapv (fn [[_op [_a [t _name]]]] (attr-value db t :target/id))
+                        expansion))]
+    (doseq [order [["B" "A"] ["A" "B"]]
+            :let [db (build order)]]
+      (testing (str "targets allocated " order)
+        (is (= ["A" "B"]
+               (targets db (ats/renumber-children
+                            db [:sy/renumber-children [:parent/uuid "P"]
+                                :parent/child :child/tid :i]))))
+        (is (= ["A" "B"]
+               (targets db (ats/renumber-series
+                            db [:sy/renumber-series :child/tid :i]))))
+        (is (= ["A" "B"]
+               (targets db (ats/retract-attr-of-children
+                            db [:sy/retract-attr-of-children [:parent/uuid "P"]
+                                :parent/child :child/tid :i]))))
+        (is (= [0 1]
+               (mapv last (ats/renumber-children
+                           db [:sy/renumber-children [:parent/uuid "P"]
+                               :parent/child :child/tid :i]))))))))
+
+;; a scalar child id with parents named by many-valued ref aliases: each
+;; parent is named, and the parents ordered, by its alias whose target sorts
+;; first by value (A of {A, Z}, then M), whatever order the leaves were
+;; allocated in (Z, M, A here)
+(deftest detach-scalar-id-alias-parents-expansion-test
+  (let [schema {:leaf/name {:db/unique :db.unique/identity}
+                :child/id {:db/unique :db.unique/identity}
+                :parent/alias {:db/unique :db.unique/identity
+                               :db/valueType :db.type/ref
+                               :db/cardinality :db.cardinality/many}
+                :parent/child {:db/valueType :db.type/ref
+                               :db/cardinality :db.cardinality/many}}
+        db (ds/db-with (ds/empty-db schema)
+                       [{:leaf/name "Z"} {:leaf/name "M"} {:leaf/name "A"}
+                        {:child/id "X" :i 0} {:child/id "U" :i 7} {:child/id "V" :i 7}])
+        leaf #(ds/entid db [:leaf/name %])
+        db (ds/db-with db [{:parent/alias [(leaf "A") (leaf "Z")]
+                            :parent/child [[:child/id "X"] [:child/id "U"]]}
+                           {:parent/alias [(leaf "M")]
+                            :parent/child [[:child/id "X"] [:child/id "V"]]}])]
+    (is (= [3 2] [(leaf "A") (leaf "M")]))
+    (is (= [[:db.fn/retractAttribute [:child/id "X"] :i]
+            [:db/retract [:parent/alias 3] :parent/child [:child/id "X"]]
+            [:db/add [:child/id "U"] :i 0]
+            [:db/retract [:parent/alias 2] :parent/child [:child/id "X"]]
+            [:db/add [:child/id "V"] :i 0]]
+           (ats/detach-everywhere db [:sy/detach-everywhere :parent/child :child/id :i "X"])))))
+
+(defn- now-ms []
+  #?(:clj (System/currentTimeMillis)
+     :cljs (.now js/Date)))
+
+;; layers of two entities, each pointing through its own many-valued unique ref
+;; alias at both entities of the layer below: every path down reaches the same
+;; targets, so a key computed once per path would cost 2^layers
+(deftest shared-alias-targets-key-once-test
+  (let [many-ref {:db/unique :db.unique/identity
+                  :db/valueType :db.type/ref
+                  :db/cardinality :db.cardinality/many}
+        schema {:alias/left many-ref
+                :alias/right many-ref
+                :child/id {:db/unique :db.unique/identity
+                           :db/valueType :db.type/ref}
+                :leaf/name {:db/unique :db.unique/identity}}
+        layers 20
+        leaves (ds/with (ds/empty-db schema)
+                        [{:db/id -1 :leaf/name "A"} {:db/id -2 :leaf/name "B"}])
+        [db targets] (reduce (fn [[db targets] _]
+                               (let [r (ds/with db [{:db/id -1 :alias/left targets}
+                                                    {:db/id -2 :alias/right targets}])]
+                                 [(:db-after r) (mapv (:tempids r) [-1 -2])]))
+                             [(:db-after leaves) (mapv (:tempids leaves) [-1 -2])]
+                             (range layers))
+        db (ds/db-with db [{:child/id (first targets) :i 7}])
+        start (now-ms)
+        expansion (ats/renumber-series db [:sy/renumber-series :child/id :i])
+        elapsed (- (now-ms) start)]
+    (println "shared-alias-targets-key-once-test:" layers "layers," elapsed "ms")
+    (is (= [[:db/add [:child/id (first targets)] :i 0]] expansion))
+    (is (< elapsed 1000) (str elapsed " ms"))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; comparison: one logical db built in different orders gives one result
 
@@ -323,11 +539,38 @@
         (recur (assoc v i (v j) j (v i)) (dec i)))
       v)))
 
+(defn target-name
+  "the c<k> name in a fixture target ident"
+  [[_a v]]
+  (if (vector? v) (second v) v))
+
+(defn target-ident
+  "the ident of the fixture's ref-id target named n"
+  [{:keys [alias-ids?]} n]
+  (if alias-ids?
+    [:target/alias [:leaf/name n]]
+    [:target/name n]))
+
 (defn gen-fixture
   "parents (some with no lookup ref), children with missing, duplicate and
-  gapped indexes, some with no :child/uuid, each held by 0-3 parents"
+  gapped indexes, some with no id, each held by 0-3 parents. On every third
+  seed the child id is the ref :child/ref to a :target/name target, so its
+  order must come from the target's value, not its entity id. On every sixth
+  seed the target is named only by :target/alias, a many-valued unique ref to
+  leaves, and some targets get a second alias a<k> or z<k> that sorts before
+  or after every c<k>."
   [seed]
   (let [r (rng seed)
+        ref-ids? (zero? (mod seed 3))
+        alias-ids? (zero? (mod seed 6))
+        id-attr (if ref-ids? :child/ref :child/uuid)
+        fixture-target-ident (if alias-ids?
+                               (fn [n] [:target/alias [:leaf/name n]])
+                               (fn [n] [:target/name n]))
+        child-ident (fn [k]
+                      (if ref-ids?
+                        [:child/ref (fixture-target-ident (str "c" k))]
+                        [:child/uuid (str "c" k)]))
         named-parents? (zero? (rand-int! r 4))
         n-parents (rand-int! r 4)
         n-children (rand-int! r 7)
@@ -338,11 +581,17 @@
                       (range n-parents))
         children (mapv (fn [k]
                          (let [anonymous? (zero? (rand-int! r 8))
-                               index (rand-int! r 6)]
+                               index (rand-int! r 6)
+                               extra (when alias-ids? (rand-int! r 3))]
                            {:ident (if anonymous?
                                      [:child/tag (str "t" k)]
-                                     [:child/uuid (str "c" k)])
-                            :index (when (< index 5) index)}))
+                                     (child-ident k))
+                            :index (when (< index 5) index)
+                            :aliases (into [(str "c" k)]
+                                           (case extra
+                                             1 [(str "a" k)]
+                                             2 [(str "z" k)]
+                                             []))}))
                        (range n-children))
         links (vec
                (mapcat (fn [{:keys [ident]}]
@@ -352,11 +601,14 @@
                        children))
         child-ids (->> children
                        (map :ident)
-                       (filter #(= :child/uuid (first %)))
-                       (map second)
+                       (filter #(child-id-attrs (first %)))
+                       (map (fn [[_a v]] (if ref-ids? (target-name v) v)))
                        (into ["missing"]))
         parent-idents (conj parents [:parent/uuid "missing"])]
     {:seed seed
+     :id-attr id-attr
+     :ref-ids? ref-ids?
+     :alias-ids? alias-ids?
      :parents parents
      :children children
      :links links
@@ -365,38 +617,54 @@
 
 (defn build-db
   "the fixture inserted entity by entity, then link by link, in an order drawn
-  from order-seed, so entity ids differ between orders"
-  [{:keys [parents children links]} order-seed]
+  from order-seed, so entity ids differ between orders; :child/ref targets
+  (with an extra unused one) go first, in their own drawn order"
+  [{:keys [parents children links ref-ids? alias-ids?]} order-seed]
   (let [r (rng order-seed)
+        ref-children (cons {:aliases ["unused"]}
+                           (filter (fn [{[a] :ident}] (= :child/ref a)) children))
+        leaves (when alias-ids?
+                 (for [{:keys [aliases]} ref-children
+                       n aliases]
+                   {:leaf/name n}))
+        targets (when ref-ids?
+                  (map (fn [{:keys [aliases]}]
+                         (if alias-ids?
+                           {:target/alias (mapv (fn [n] [:leaf/name n]) aliases)}
+                           {:target/name (first aliases)}))
+                       ref-children))
         entities (concat (map (fn [[a v]] {a v}) parents)
                          (map (fn [{[a v] :ident index :index}]
                                 (cond-> {a v} index (assoc :i index)))
                               children))
         db (reduce (fn [db e] (ds/db-with db [e]))
                    (ds/empty-db schema)
-                   (shuffle! r entities))]
+                   (concat (shuffle! r leaves) (shuffle! r targets)
+                           (shuffle! r entities)))]
     (reduce (fn [db [p c]]
               (ds/db-with db [[:db/add (eid-of db p) :parent/child (eid-of db c)]]))
             db
             (shuffle! r links))))
 
 (defn fixture-ops
-  [db {:keys [child-id parent-ident]}]
-  ;; a parent with no lookup ref is named by its entity id in this db
+  [db {:keys [child-id parent-ident id-attr ref-ids?] :as fixture}]
+  ;; a parent with no lookup ref is named by its entity id in this db, and so
+  ;; is a :child/ref id's target (the "missing" one resolves to nil)
   (let [parent-ref (if (= :parent/uuid (first parent-ident))
                      parent-ident
-                     (or (eid-of db parent-ident) [:parent/uuid "missing"]))]
+                     (or (eid-of db parent-ident) [:parent/uuid "missing"]))
+        id (if ref-ids? (eid-of db (target-ident fixture child-id)) child-id)]
     {:detach-everywhere
      [ats/detach-everywhere
-      [:sy/detach-everywhere :parent/child :child/uuid :i child-id]]
+      [:sy/detach-everywhere :parent/child id-attr :i id]]
      :renumber-series
-     [ats/renumber-series [:sy/renumber-series :child/uuid :i]]
+     [ats/renumber-series [:sy/renumber-series id-attr :i]]
      :renumber-children
      [ats/renumber-children
-      [:sy/renumber-children parent-ref :parent/child :child/uuid :i]]
+      [:sy/renumber-children parent-ref :parent/child id-attr :i]]
      :retract-attr-of-children
      [ats/retract-attr-of-children
-      [:sy/retract-attr-of-children parent-ref :parent/child :child/uuid :i]]}))
+      [:sy/retract-attr-of-children parent-ref :parent/child id-attr :i]]}))
 
 (defn run-op
   [fixture order-seed op-key]
@@ -409,10 +677,11 @@
      :value (db-value db-after)}))
 
 (defn check-invariant
-  [{:keys [child-id parent-ident] :as fixture} op-key {:keys [db-after] :as run} msg]
+  [{:keys [child-id parent-ident id-attr ref-ids?] :as fixture} op-key
+   {:keys [db-after] :as run} msg]
   (case op-key
     :detach-everywhere
-    (when-let [c (eid-of db-after [:child/uuid child-id])]
+    (when-let [c (eid-of db-after [id-attr (if ref-ids? (target-ident fixture child-id) child-id)])]
       (is (nil? (attr-value db-after c :i)) msg)
       (is (empty? (parents-of db-after c)) msg)
       ;; the last former parent (the last :db/retract, in value order) always
@@ -421,7 +690,7 @@
       ;; surviving child of a former parent held by any other parent);
       ;; detach-shared-surviving-child-test and detach-unvisited-holder-test
       ;; pin the cases where it does not
-      (let [child-ref [:child/uuid child-id]
+      (let [child-ref [id-attr (if ref-ids? (target-ident fixture child-id) child-id)]
             former (filter (fn [[_p c]] (= child-ref c)) (:links fixture))
             former-set (set (map first former))
             holders (reduce (fn [m [p c]] (update m c (fnil conj #{}) p))
@@ -429,7 +698,7 @@
                             (:links fixture))
             shared? (some (fn [[p c]]
                             (and (former-set p)
-                                 (= :child/uuid (first c))
+                                 (child-id-attrs (first c))
                                  (not= child-ref c)
                                  (< 1 (count (holders c)))))
                           (:links fixture))
@@ -447,7 +716,7 @@
             (is (contiguous? (eid-of db-after p)) msg)))))
 
     :renumber-series
-    (let [indexes (->> (ds/datoms db-after :aevt :child/uuid)
+    (let [indexes (->> (ds/datoms db-after :aevt id-attr)
                        (keep #(attr-value db-after (:e %) :i))
                        (sort))]
       (is (= (range (count indexes)) indexes) msg))

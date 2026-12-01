@@ -80,52 +80,112 @@
   [db attr]
   (= :db.type/ref (get-in (:schema db) [attr :db/valueType])))
 
-(defn- children
-  "parent p's children holding id-attr, as [{:e :id :index}] ordered by
-  (index, id); children with no id-attr value are left out"
-  [db p parent-child-attr id-attr index-attr]
-  (->> (ds/datoms db :eavt p parent-child-attr)
-       (keep (fn [d]
-               (let [c (:v d)
-                     id (attr-value db c id-attr)]
-                 (when (some? id)
-                   {:e c
-                    :id id
-                    :index (attr-value db c index-attr)}))))
-       (sort-by (juxt :index :id) compare-index-id)
-       (vec)))
-
 (defn- renumber
   [id-attr index-attr ids]
   (map-indexed (fn [i id] [:db/add [id-attr id] index-attr i]) ids))
 
-(defn- lookup-ref
-  "a lookup ref naming entity e by the first unique attr (by name) it holds,
-  or nil"
-  [db e]
-  (->> (:schema db)
-       (keep (fn [[attr props]]
-               (when (:db/unique props) attr)))
-       (sort compare-values)
-       (some (fn [attr]
-               (when-let [vs (seq (map :v (ds/datoms db :eavt e attr)))]
-                 [attr (first (sort compare-values vs))])))))
+;; value keys are computed through a keyer, {:db db :cache volatile-map},
+;; made once per op call (keyer) and dropped with it, so each entity's key is
+;; computed at most once per call however many paths reach it
+
+(defn- keyer [db]
+  {:db db
+   :cache (volatile! {})})
+
+(defn- cached
+  "the value under k in kx's cache, computing it with (f) on a miss"
+  [kx k f]
+  (let [cache (:cache kx)]
+    (if-let [[_ v] (find @cache k)]
+      v
+      (let [v (f)]
+        (vswap! cache assoc k v)
+        v))))
 
 (declare entity-key)
+
+(declare value-key)
+
+(defn- identity-values
+  "[attr values] for the first unique attr (by name) entity e holds, or nil"
+  [kx e]
+  (cached kx [:identity-values e]
+          (fn []
+            (let [db (:db kx)]
+              (->> (:schema db)
+                   (keep (fn [[attr props]]
+                           (when (:db/unique props) attr)))
+                   (sort compare-values)
+                   (some (fn [attr]
+                           (when-let [vs (seq (map :v (ds/datoms db :eavt e attr)))]
+                             [attr vs]))))))))
+
+(defn- key-edges
+  "the entities entity-key of e recurses into: the targets of its identity
+  values that are refs, or ref components of a composite tuple"
+  [kx e]
+  (let [db (:db kx)
+        [attr vs] (identity-values kx e)
+        props (get (:schema db) attr)]
+    (cond
+      (= :db.type/ref (:db/valueType props))
+      vs
+
+      (:db/tupleAttrs props)
+      (mapcat (fn [v]
+                (when (sequential? v)
+                  (keep (fn [[a x]]
+                          (when (and (some? x) (ref-attr? db a)) x))
+                        (map vector (:db/tupleAttrs props) v))))
+              vs)
+
+      :else nil)))
+
+(defn- reach
+  "every entity entity-key of e can visit, e included"
+  [kx e]
+  (cached kx [:reach e]
+          (fn []
+            (loop [todo [e]
+                   seen #{e}]
+              (if-let [x (peek todo)]
+                (let [new (remove seen (key-edges kx x))]
+                  (recur (into (pop todo) new) (into seen new)))
+                seen)))))
+
+(defn- min-value
+  "[v key] for the value of attr among vs whose value-key is smallest (ties by
+  the value itself); never chosen by entity id, so of several ref values the
+  one whose target sorts first by value wins"
+  [kx attr vs seen]
+  (->> vs
+       (map (fn [v] [v (value-key kx attr v seen)]))
+       (sort (fn [[va ka] [vb kb]]
+               (let [c (compare-values ka kb)]
+                 (if (zero? c) (compare-values va vb) c))))
+       (first)))
+
+(defn- lookup-ref
+  "a lookup ref naming entity e by the first unique attr (by name) it holds,
+  with its smallest value by value-key, or nil"
+  [kx e]
+  (when-let [[attr vs] (identity-values kx e)]
+    [attr (first (min-value kx attr vs #{e}))]))
 
 (defn- value-key
   "attr's value v for the value order: a ref as its target's entity-key, and
   likewise each ref component of a composite tuple"
-  [db attr v seen]
-  (let [props (get (:schema db) attr)]
+  [kx attr v seen]
+  (let [db (:db kx)
+        props (get (:schema db) attr)]
     (cond
       (= :db.type/ref (:db/valueType props))
-      (entity-key db v seen)
+      (entity-key kx v seen)
 
       (and (:db/tupleAttrs props) (sequential? v))
       (mapv (fn [a x]
               (if (and (some? x) (ref-attr? db a))
-                (entity-key db x seen)
+                (entity-key kx x seen)
                 x))
             (:db/tupleAttrs props) v)
 
@@ -133,14 +193,46 @@
 
 (defn- entity-key
   "entity e for the value order: its lookup ref with each ref value replaced
-  by its target's entity-key, recursively down to scalars; e's entity id on a
-  cycle or when e has no lookup ref"
-  [db e seen]
-  (if (contains? seen e)
-    e
-    (if-let [[attr v] (lookup-ref db e)]
-      [attr (value-key db attr v (conj seen e))]
-      e)))
+  by its target's entity-key, recursively down to scalars, and of several
+  values of that attr the smallest such key; e's entity id on a cycle or when
+  e has no lookup ref.
+
+  The result depends on `seen` only through the entities in it that e can
+  reach, so it is cached under e and those (none, on acyclic data)."
+  [kx e seen]
+  (let [r (reach kx e)
+        seen-here (into #{} (filter r) seen)]
+    (cached kx [:entity-key e seen-here]
+            (fn []
+              (if (contains? seen-here e)
+                e
+                (if-let [[attr vs] (identity-values kx e)]
+                  [attr (second (min-value kx attr vs (conj seen-here e)))]
+                  e))))))
+
+(defn- id-key
+  "id-attr's value id for the value order: a scalar id as itself, a ref id as
+  its target's entity-key"
+  [kx id-attr id]
+  (value-key kx id-attr id #{}))
+
+(defn- children
+  "parent p's children holding id-attr, as [{:e :id :key :index}] ordered by
+  (index, id), a ref id by its target's entity-key; children with no id-attr
+  value are left out"
+  [kx p parent-child-attr id-attr index-attr]
+  (let [db (:db kx)]
+    (->> (ds/datoms db :eavt p parent-child-attr)
+         (keep (fn [d]
+                 (let [c (:v d)
+                       id (attr-value db c id-attr)]
+                   (when (some? id)
+                     {:e c
+                      :id id
+                      :key (id-key kx id-attr id)
+                      :index (attr-value db c index-attr)}))))
+         (sort-by (juxt :index :key) compare-index-id)
+         (vec))))
 
 (defn- compare-parent-keys
   [[ref-a & more-a] [ref-b & more-b]]
@@ -158,18 +250,19 @@
   lookup ref), its children's ids in order, then its [attr value] pairs, a
   ref value written as its target's entity-key (nil when the target has no
   lookup ref)"
-  [db p parent-child-attr id-attr index-attr]
-  [(when (lookup-ref db p)
-     (entity-key db p #{}))
-   (mapv :id (children db p parent-child-attr id-attr index-attr))
-   (->> (ds/datoms db :eavt p)
-        (map (fn [d]
-               [(:a d) (if (ref-attr? db (:a d))
-                         (when (lookup-ref db (:v d))
-                           (entity-key db (:v d) #{p}))
-                         (value-key db (:a d) (:v d) #{p}))]))
-        (sort compare-values)
-        (vec))])
+  [kx p parent-child-attr id-attr index-attr]
+  (let [db (:db kx)]
+    [(when (lookup-ref kx p)
+       (entity-key kx p #{}))
+     (mapv :key (children kx p parent-child-attr id-attr index-attr))
+     (->> (ds/datoms db :eavt p)
+          (map (fn [d]
+                 [(:a d) (if (ref-attr? db (:a d))
+                           (when (lookup-ref kx (:v d))
+                             (entity-key kx (:v d) #{p}))
+                           (value-key kx (:a d) (:v d) #{p}))]))
+          (sort compare-values)
+          (vec))]))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; ops
@@ -194,7 +287,8 @@
   renumbered in value order, the last visited parent's index wins for a child
   shared among them, and a parent not visited is not renumbered."
   [db [_op parent-child-attr id-attr index-attr id]]
-  (let [child-ref [id-attr id]
+  (let [kx (keyer db)
+        child-ref [id-attr id]
         child (resolve-entity db child-ref)]
     (if-not child
       []
@@ -204,8 +298,8 @@
                                db parent-child-attr child)
                          (map (fn [p]
                                 {:p p
-                                 :ref (lookup-ref db p)
-                                 :key (parent-key db p parent-child-attr
+                                 :ref (lookup-ref kx p)
+                                 :key (parent-key kx p parent-child-attr
                                                   id-attr index-attr)}))
                          ;; entity ids only break ties between parents
                          ;; equal on every value; sort-by is stable
@@ -215,7 +309,7 @@
               (mapcat (fn [{:keys [p ref]}]
                         (let [parent-ref (or ref p)]
                           (cons [:db/retract parent-ref parent-child-attr child-ref]
-                                (->> (children db p parent-child-attr id-attr index-attr)
+                                (->> (children kx p parent-child-attr id-attr index-attr)
                                      (remove #(= child (:e %)))
                                      (map :id)
                                      (renumber id-attr index-attr))))))
@@ -223,15 +317,18 @@
 
 (defn renumber-series
   "[:sy/renumber-series id-attr index-attr]: every entity holding both attrs,
-  renumbered 0..n-1 by (index, id)"
+  renumbered 0..n-1 by (index, id), a ref id by its target's entity-key"
   [db [_op id-attr index-attr]]
   (->> (ds/datoms db :aevt id-attr)
-       (keep (fn [d]
-               (let [index (attr-value db (:e d) index-attr)]
-                 (when (some? index)
-                   [index (:v d)]))))
-       (sort compare-index-id)
-       (map second)
+       (keep (let [kx (keyer db)]
+               (fn [d]
+                 (let [index (attr-value db (:e d) index-attr)]
+                   (when (some? index)
+                     {:index index
+                      :key (id-key kx id-attr (:v d))
+                      :id (:v d)})))))
+       (sort-by (juxt :index :key) compare-index-id)
+       (map :id)
        (renumber id-attr index-attr)
        (vec)))
 
@@ -240,7 +337,7 @@
   the parent's children renumbered 0..n-1 by (index, id)"
   [db [_op parent-ref parent-child-attr id-attr index-attr]]
   (if-let [p (resolve-entity db parent-ref)]
-    (->> (children db p parent-child-attr id-attr index-attr)
+    (->> (children (keyer db) p parent-child-attr id-attr index-attr)
          (map :id)
          (renumber id-attr index-attr)
          (vec))
@@ -248,11 +345,14 @@
 
 (defn retract-attr-of-children
   "[:sy/retract-attr-of-children parent-ref parent-child-attr id-attr attr]:
-  retracts attr from every child of the parent holding id-attr, ordered by id"
+  retracts attr from every child of the parent holding id-attr, ordered by id,
+  a ref id by its target's entity-key"
   [db [_op parent-ref parent-child-attr id-attr attr]]
   (if-let [p (resolve-entity db parent-ref)]
     (->> (ds/datoms db :eavt p parent-child-attr)
          (keep (fn [d] (attr-value db (:v d) id-attr)))
-         (sort compare-values)
-         (mapv (fn [id] [:db.fn/retractAttribute [id-attr id] attr])))
+         (map (let [kx (keyer db)]
+                (fn [id] {:key (id-key kx id-attr id) :id id})))
+         (sort-by :key compare-values)
+         (mapv (fn [{:keys [id]}] [:db.fn/retractAttribute [id-attr id] attr])))
     []))

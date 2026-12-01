@@ -85,8 +85,15 @@
   (map-indexed (fn [i id] [:db/add [id-attr id] index-attr i]) ids))
 
 ;; value keys are computed through a keyer, {:db db :cache volatile-map},
-;; made once per op call (keyer) and dropped with it, so each entity's key is
-;; computed at most once per call however many paths reach it
+;; made once per op call (keyer) and dropped with it.
+;;
+;; an entity's key depends on the path that reached it: an entity already on
+;; the path (`seen`) keys as its entity id. so each key is cached with the
+;; facts about `seen` its computation consulted ({entity on-path?}), and is
+;; reused for any later `seen` agreeing on all of them. that gives the key the
+;; plain recursion would, but computes it once per distinct set of consulted
+;; facts instead of once per path, which on cyclic alias graphs is the
+;; difference between linear and exponential
 
 (defn- keyer [db]
   {:db db
@@ -102,9 +109,7 @@
         (vswap! cache assoc k v)
         v))))
 
-(declare entity-key)
-
-(declare value-key)
+(declare entity-key+deps)
 
 (defn- identity-values
   "[attr values] for the first unique attr (by name) entity e holds, or nil"
@@ -120,50 +125,93 @@
                            (when-let [vs (seq (map :v (ds/datoms db :eavt e attr)))]
                              [attr vs]))))))))
 
-(defn- key-edges
-  "the entities entity-key of e recurses into: the targets of its identity
-  values that are refs, or ref components of a composite tuple"
-  [kx e]
+(defn- value-key+deps
+  "[key deps]: attr's value v for the value order under seen, a ref as its
+  target's entity-key and likewise each ref component of a composite tuple;
+  deps are the {entity on-path?} facts about seen the key depends on"
+  [kx attr v seen]
   (let [db (:db kx)
-        [attr vs] (identity-values kx e)
         props (get (:schema db) attr)]
     (cond
       (= :db.type/ref (:db/valueType props))
-      vs
+      (entity-key+deps kx v seen)
 
-      (:db/tupleAttrs props)
-      (mapcat (fn [v]
-                (when (sequential? v)
-                  (keep (fn [[a x]]
-                          (when (and (some? x) (ref-attr? db a)) x))
-                        (map vector (:db/tupleAttrs props) v))))
-              vs)
+      (and (:db/tupleAttrs props) (sequential? v))
+      (reduce (fn [[k deps] [a x]]
+                (if (and (some? x) (ref-attr? db a))
+                  (let [[xk xdeps] (entity-key+deps kx x seen)]
+                    [(conj k xk) (merge deps xdeps)])
+                  [(conj k x) deps]))
+              [[] {}]
+              (map vector (:db/tupleAttrs props) v))
 
-      :else nil)))
+      :else [v {}])))
 
-(defn- reach
-  "every entity entity-key of e can visit, e included"
-  [kx e]
-  (cached kx [:reach e]
-          (fn []
-            (loop [todo [e]
-                   seen #{e}]
-              (if-let [x (peek todo)]
-                (let [new (remove seen (key-edges kx x))]
-                  (recur (into (pop todo) new) (into seen new)))
-                seen)))))
+(defn- min-value+deps
+  "[[v key] deps]: of attr's values vs, the one whose value-key is smallest
+  (ties by the value itself), never chosen by entity id.
+
+  A ref value on the path or with no lookup ref keys as its entity id, a
+  number, which sorts before every other ref key (a vector); when there is
+  one, the smallest such id wins and the others need no key"
+  [kx attr vs seen]
+  (let [db (:db kx)
+        by-key (fn [[va ka] [vb kb]]
+                 (let [c (compare-values ka kb)]
+                   (if (zero? c) (compare-values va vb) c)))
+        ref? (= :db.type/ref (get-in (:schema db) [attr :db/valueType]))
+        terminal? (fn [v]
+                    (or (contains? seen v) (nil? (identity-values kx v))))
+        terminals (when ref? (filter terminal? vs))]
+    (if (seq terminals)
+      (let [v (first (sort compare-values terminals))]
+        [[v v]
+         (into {}
+               (keep (fn [v]
+                       (when (identity-values kx v)
+                         [v (contains? seen v)])))
+               vs)])
+      (let [keyed (map (fn [v]
+                         (let [[k deps] (value-key+deps kx attr v seen)]
+                           [v k deps]))
+                       vs)]
+        [(first (sort by-key (map (fn [[v k _]] [v k]) keyed)))
+         (reduce merge {} (map #(nth % 2) keyed))]))))
+
+(defn- entity-key+deps
+  "[key deps]: entity e for the value order under seen: its lookup ref with
+  each ref value replaced by its target's entity-key, recursively down to
+  scalars, and of several values of that attr the smallest such key; e's
+  entity id when e is on the path (seen) or has no lookup ref. deps are the
+  {entity on-path?} facts about seen the key depends on.
+
+  Cached under e with the deps of its own computation (e itself excluded: it
+  is always on the path below e), reused for any seen agreeing on them."
+  [kx e seen]
+  (if (contains? seen e)
+    [e {e true}]
+    (let [cache (:cache kx)
+          agrees? (fn [deps]
+                    (every? (fn [[x on-path?]] (= on-path? (contains? seen x)))
+                            deps))
+          hit (some (fn [entry] (when (agrees? (:deps entry)) entry))
+                    (get @cache [:entity-key e]))]
+      (if hit
+        [(:key hit) (assoc (:deps hit) e false)]
+        (let [[k deps] (if-let [[attr vs] (identity-values kx e)]
+                         (let [[[_v mk] deps] (min-value+deps kx attr vs (conj seen e))]
+                           [[attr mk] deps])
+                         [e {}])
+              deps (dissoc deps e)]
+          (vswap! cache update [:entity-key e] (fnil conj []) {:deps deps :key k})
+          [k (assoc deps e false)])))))
 
 (defn- min-value
   "[v key] for the value of attr among vs whose value-key is smallest (ties by
   the value itself); never chosen by entity id, so of several ref values the
   one whose target sorts first by value wins"
   [kx attr vs seen]
-  (->> vs
-       (map (fn [v] [v (value-key kx attr v seen)]))
-       (sort (fn [[va ka] [vb kb]]
-               (let [c (compare-values ka kb)]
-                 (if (zero? c) (compare-values va vb) c))))
-       (first)))
+  (first (min-value+deps kx attr vs seen)))
 
 (defn- lookup-ref
   "a lookup ref naming entity e by the first unique attr (by name) it holds,
@@ -176,39 +224,15 @@
   "attr's value v for the value order: a ref as its target's entity-key, and
   likewise each ref component of a composite tuple"
   [kx attr v seen]
-  (let [db (:db kx)
-        props (get (:schema db) attr)]
-    (cond
-      (= :db.type/ref (:db/valueType props))
-      (entity-key kx v seen)
-
-      (and (:db/tupleAttrs props) (sequential? v))
-      (mapv (fn [a x]
-              (if (and (some? x) (ref-attr? db a))
-                (entity-key kx x seen)
-                x))
-            (:db/tupleAttrs props) v)
-
-      :else v)))
+  (first (value-key+deps kx attr v seen)))
 
 (defn- entity-key
   "entity e for the value order: its lookup ref with each ref value replaced
   by its target's entity-key, recursively down to scalars, and of several
-  values of that attr the smallest such key; e's entity id on a cycle or when
-  e has no lookup ref.
-
-  The result depends on `seen` only through the entities in it that e can
-  reach, so it is cached under e and those (none, on acyclic data)."
+  values of that attr the smallest such key; e's entity id on a cycle (e in
+  seen) or when e has no lookup ref"
   [kx e seen]
-  (let [r (reach kx e)
-        seen-here (into #{} (filter r) seen)]
-    (cached kx [:entity-key e seen-here]
-            (fn []
-              (if (contains? seen-here e)
-                e
-                (if-let [[attr vs] (identity-values kx e)]
-                  [attr (second (min-value kx attr vs (conj seen-here e)))]
-                  e))))))
+  (first (entity-key+deps kx e seen)))
 
 (defn- id-key
   "id-attr's value id for the value order: a scalar id as itself, a ref id as

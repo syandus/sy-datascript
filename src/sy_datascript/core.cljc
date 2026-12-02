@@ -354,45 +354,64 @@
     :sy/add-time-in-seconds [(nth tx 2 nil)]
     nil))
 
-(defn- tx-tempids
-  "The explicit tempids in tx `x`: a string or negative id as a map's :db/id,
-  in an op's entity position, or as a value of a ref or reverse ref attr in a
-  map (nested entity maps too) or a :db/add. A list or vector value is a
-  lookup ref, never a tempid; values of other attrs are data and not scanned."
+(defn- first-tx-tempid
+  "The first explicit tempid in tx `x`, or nil: a string or negative id as a
+  map's :db/id, in an op's entity position, or as a value of a ref or reverse
+  ref attr in a map (nested entity maps too) or a :db/add. A list or vector
+  value is a lookup ref, never a tempid; values of other attrs are data and
+  not scanned. Scans in order (a map's :db/id, then its entries; an op's
+  entity, then its value; a :sy/* op's carried txs) and stops at the first:
+  map entries and ref values are stepped one at a time, so nothing after it
+  is realized. Off an explicit stack of [kind seq], so nesting depth costs no
+  stack."
   [schema x]
-  (cond
-    (map? x)
-    (concat
-     (when (explicit-tempid? (:db/id x)) [(:db/id x)])
-     (mapcat (fn [[a v]]
-               (when (or (ref-attr? schema a) (reverse-ref-attr? schema a))
-                 (mapcat (fn [v]
-                           (cond
-                             (map? v) (tx-tempids schema v)
-                             (explicit-tempid? v) [v]
-                             :else nil))
-                         (ref-values schema a v))))
-             (dissoc x :db/id)))
+  (let [ref-like? (fn [a] (or (ref-attr? schema a) (reverse-ref-attr? schema a)))]
+    (loop [stack (list [:txs (list x)])]
+      (if-let [[kind items] (peek stack)]
+        (if-let [items (seq items)]
+          (let [item (first items)
+                stack (conj (pop stack) [kind (rest items)])]
+            (case kind
+              :txs
+              (cond
+                (map? item)
+                (if (explicit-tempid? (:db/id item))
+                  (:db/id item)
+                  (recur (conj stack [:entries (dissoc item :db/id)])))
 
-    (and (vector? x) (contains? entity-position-ops (first x)))
-    (concat
-     (when (explicit-tempid? (second x)) [(second x)])
-     (let [a (nth x 2 nil)
-           v (nth x 3 nil)]
-       (when (and (= :db/add (first x))
-                  (or (ref-attr? schema a) (reverse-ref-attr? schema a))
-                  (explicit-tempid? v))
-         [v])))
+                (and (vector? item) (contains? entity-position-ops (first item)))
+                (let [e (second item)
+                      a (nth item 2 nil)
+                      v (nth item 3 nil)]
+                  (cond
+                    (explicit-tempid? e) e
+                    (and (= :db/add (first item)) (ref-like? a) (explicit-tempid? v)) v
+                    :else (recur stack)))
 
-    (vector? x)
-    (mapcat (fn [tx] (tx-tempids schema tx)) (tempid-scan-txs x))
+                (vector? item)
+                (recur (conj stack [:txs (tempid-scan-txs item)]))
 
-    :else nil))
+                :else
+                (recur stack))
+
+              :entries
+              (let [[a v] item]
+                (if (ref-like? a)
+                  (recur (conj stack [:values (ref-values schema a v)]))
+                  (recur stack)))
+
+              :values
+              (cond
+                (map? item) (recur (conj stack [:txs (list item)]))
+                (explicit-tempid? item) item
+                :else (recur stack))))
+          (recur (pop stack)))
+        nil))))
 
 (defn- assert-no-tempids-in-sequence
-  "Throws when `tx` holds an explicit tempid (see tx-tempids)."
+  "Throws when `tx` holds an explicit tempid (see first-tx-tempid)."
   [schema tx]
-  (when-let [tempid (first (tx-tempids schema tx))]
+  (when-let [tempid (first-tx-tempid schema tx)]
     (throw (ex-info "Explicit tempids are not allowed inside :sy/sequence"
                     {:type :sy-datascript/tempid-in-sequence
                      :tempid tempid
@@ -649,14 +668,100 @@
       :sy/only-if-exists (when (< 3 (count tx)) [(nth tx 3)])
       nil)))
 
+(defn- identity-cache
+  "A mutable map keyed by identity, so a deep tx is never hashed or compared."
+  []
+  #?(:clj (java.util.IdentityHashMap.)
+     :cljs (js/Map.)))
+
+(defn- cached? [cache k]
+  #?(:clj (.containsKey ^java.util.IdentityHashMap cache k)
+     :cljs (.has cache k)))
+
+(defn- cached [cache k]
+  #?(:clj (.get ^java.util.IdentityHashMap cache k)
+     :cljs (.get cache k)))
+
+(defn- cache! [cache k v]
+  #?(:clj (.put ^java.util.IdentityHashMap cache k v)
+     :cljs (.set cache k v))
+  v)
+
+(defn- bottom-up
+  "(value tx value-of) for the vector `tx`, where value-of gives the value of
+  each of (children tx) and nil for a non-vector. Children come first, off an
+  explicit stack rather than the call stack, so nesting depth costs no stack;
+  `cache` holds each vector's value by identity, so each is computed once."
+  [tx children value cache]
+  (let [value-of (fn [c] (when (vector? c) (cached cache c)))]
+    (loop [stack [tx]]
+      (if-let [t (peek stack)]
+        (if (cached? cache t)
+          (recur (pop stack))
+          (let [pending (into []
+                              (filter (fn [c] (and (vector? c) (not (cached? cache c)))))
+                              (children t))]
+            (if (seq pending)
+              (recur (into stack pending))
+              (do (cache! cache t (value t value-of))
+                  (recur (pop stack))))))
+        (cached cache tx)))))
+
 (defn- holds-apply-time-op?
   "True when `tx`, or a tx it carries at any depth, is an apply-time op."
-  [tx]
-  (and (vector? tx)
-       (or (contains? apply-time-ops (first tx))
-           (boolean (some holds-apply-time-op? (inner-txs tx))))))
+  ([tx] (holds-apply-time-op? tx (identity-cache)))
+  ([tx cache]
+   (and (vector? tx)
+        (bottom-up tx
+                   (fn [t]
+                     (when-not (contains? apply-time-ops (first t))
+                       (inner-txs t)))
+                   (fn [t value-of]
+                     (or (contains? apply-time-ops (first t))
+                         (boolean (some value-of (inner-txs t)))))
+                   cache))))
 
-(declare series-targets*)
+(defn- own-series-targets
+  "The series an op that carries no txs reads and writes."
+  [tx]
+  (case (first tx)
+    (:sy/new-item-in-series
+     :sy/reorder-item-in-series
+     :sy/delete-item-in-series
+     :sy/renumber-series)
+    (let [[_op id-attr index-attr] tx]
+      [[:series id-attr index-attr]])
+
+    (:sy/new-item-in-parented-series
+     :sy/reorder-item-in-parented-series
+     :sy/delete-item-in-parented-series
+     :sy/insert-item-into-parented-series
+     :sy/remove-item-in-parented-series
+     :sy/renumber-children)
+    (let [[_op parent-lookup-ref parent-child-attr id-attr index-attr] tx]
+      [[:parented parent-lookup-ref parent-child-attr id-attr index-attr]])
+
+    :sy/migrate-item-across-parented-series
+    (let [[_op src-parent-lookup-ref dst-parent-lookup-ref
+           parent-child-attr id-attr index-attr] tx]
+      (distinct [[:parented src-parent-lookup-ref parent-child-attr id-attr index-attr]
+                 [:parented dst-parent-lookup-ref parent-child-attr id-attr index-attr]]))
+
+    :sy/detach-everywhere
+    (let [[_op parent-child-attr id-attr index-attr] tx]
+      [[:parented-any parent-child-attr id-attr index-attr]])
+
+    nil))
+
+(defn- claims-carried?
+  "True when an op claims the series of the txs it carries: elements of one
+  sequence are separate batches, so the sequence only claims the union of
+  what they touch; a guard claims what it may apply."
+  [op guarded?]
+  (case op
+    (:sy/sequence :sy/if-values :sy/if-referrers) true
+    (:sy/compare-and-swap :sy/only-if-exists) guarded?
+    false))
 
 (defn series-targets
   "The series `tx` reads and writes. `[:parented-any parent-child-attr id-attr
@@ -664,51 +769,30 @@
   txs that :sy/compare-and-swap and :sy/only-if-exists carry count too; the
   check sets it only for a batch that holds an apply-time op, so batches of
   the older ops keep their result."
-  ([tx] (series-targets* tx false))
-  ([tx guarded?] (series-targets* tx guarded?)))
+  ([tx] (series-targets tx false))
+  ([tx guarded?]
+   (when (vector? tx)
+     (if-not (claims-carried? (first tx) guarded?)
+       (own-series-targets tx)
+       ;; the carried ops' targets, first seen first, depth first; off an
+       ;; explicit stack, so nesting depth costs no stack
+       (loop [stack (list tx)
+              seen #{}
+              targets []]
+         (if (seq stack)
+           (let [t (peek stack)
+                 stack (pop stack)]
+             (cond
+               (not (vector? t))
+               (recur stack seen targets)
 
-(defn- series-targets*
-  [tx guarded?]
-  (when (vector? tx)
-    (let [[op] tx
-          carried (fn [] (vec (distinct (mapcat #(series-targets* % guarded?) (inner-txs tx)))))]
-      (case op
-        (:sy/new-item-in-series
-         :sy/reorder-item-in-series
-         :sy/delete-item-in-series
-         :sy/renumber-series)
-        (let [[_op id-attr index-attr] tx]
-          [[:series id-attr index-attr]])
+               (claims-carried? (first t) guarded?)
+               (recur (into stack (reverse (inner-txs t))) seen targets)
 
-        (:sy/new-item-in-parented-series
-         :sy/reorder-item-in-parented-series
-         :sy/delete-item-in-parented-series
-         :sy/insert-item-into-parented-series
-         :sy/remove-item-in-parented-series
-         :sy/renumber-children)
-        (let [[_op parent-lookup-ref parent-child-attr id-attr index-attr] tx]
-          [[:parented parent-lookup-ref parent-child-attr id-attr index-attr]])
-
-        :sy/migrate-item-across-parented-series
-        (let [[_op src-parent-lookup-ref dst-parent-lookup-ref
-               parent-child-attr id-attr index-attr] tx]
-          (distinct [[:parented src-parent-lookup-ref parent-child-attr id-attr index-attr]
-                     [:parented dst-parent-lookup-ref parent-child-attr id-attr index-attr]]))
-
-        :sy/detach-everywhere
-        (let [[_op parent-child-attr id-attr index-attr] tx]
-          [[:parented-any parent-child-attr id-attr index-attr]])
-
-        ;; elements of one sequence are separate batches, so the sequence
-        ;; only claims the union of what they touch; a guard claims what it
-        ;; may apply
-        (:sy/sequence :sy/if-values :sy/if-referrers)
-        (carried)
-
-        (:sy/compare-and-swap :sy/only-if-exists)
-        (when guarded? (carried))
-
-        nil))))
+               :else
+               (let [own (remove seen (own-series-targets t))]
+                 (recur stack (into seen own) (into targets own)))))
+           targets))))))
 
 (defn- parented-any-target
   "The [:parented-any ...] target a parented or parented-any target falls under."
@@ -768,15 +852,148 @@
                        :target target
                        :ops ops})))))
 
-(defn eval-ops-loop [db input-tx-data]
-  (-> (loop [tx-data input-tx-data]
-        (if (some sy-op? tx-data)
-          (do
-            (assert-safe-series-batch tx-data)
-            (recur (->> (map (partial eval-tx db) tx-data)
-                        (mapcat identity))))
-          tx-data))
-      (vec)))
+(def ^:private no-claims [#{} #{}])
+
+(defn- merge-claims
+  "The union of claim sets (see claim-sets), into the largest one, so a chain
+  shares its tail's sets.
+
+  Bound: a target is copied only into a set at least twice the size of the
+  one it came from, so at most log2(n) times: O(n log n) copies for n
+  targets. A chain costs O(n); a balanced tree of n leaves costs
+  (n / 2) log2(n), which is accepted."
+  [claims]
+  (if (empty? claims)
+    no-claims
+    (let [largest (apply max-key (fn [[targets _]] (count targets)) claims)]
+      (reduce (fn [[targets classes] c]
+                ;; skipping every occurrence of the largest is right for a
+                ;; union, unlike in conflicting?, which counts occurrences
+                (if (identical? c largest)
+                  [targets classes]
+                  [(into targets (first c)) (into classes (second c))]))
+              largest
+              claims))))
+
+(defn- claim-sets
+  "[targets classes] for `tx`: the set of series-targets and the set of
+  their parented-any-targets, each vector's cached by identity in `cache`,
+  which must serve this one `guarded?`."
+  [tx guarded? cache]
+  (if (vector? tx)
+    (bottom-up tx
+               (fn [t]
+                 (when (claims-carried? (first t) guarded?)
+                   (inner-txs t)))
+               (fn [t value-of]
+                 (if (claims-carried? (first t) guarded?)
+                   (merge-claims (vec (keep value-of (inner-txs t))))
+                   (let [own (own-series-targets t)]
+                     [(set own) (into #{} (keep parented-any-target) own)])))
+               cache)
+    no-claims))
+
+(defn- conflicting?
+  "True when two of the txs whose claim sets these are would make
+  assert-safe-series-batch throw: they share a target, or one claims a
+  parented-any target the other falls under. Iterates all but the largest."
+  [claims]
+  (let [claims (filterv (fn [[targets _]] (seq targets)) claims)]
+    (when (< 1 (count claims))
+      ;; one op object at two positions shares one cached claim, yet is two
+      ;; ops: set the largest apart by position, not identity
+      (let [largest-at (apply max-key (fn [i] (count (first (nth claims i))))
+                              (range (count claims)))
+            [big-targets big-classes] (nth claims largest-at)
+            hit? (fn [targets classes t]
+                   (let [w (parented-any-target t)]
+                     (or (contains? big-targets t)
+                         (contains? targets t)
+                         (and (some? w)
+                              (if (= w t)
+                                (or (contains? big-classes w) (contains? classes w))
+                                (or (contains? big-targets w) (contains? targets w)))))))]
+        (loop [claims (concat (subvec claims 0 largest-at)
+                              (subvec claims (inc largest-at)))
+               targets #{}
+               classes #{}]
+          (if-let [[ts cs] (first claims)]
+            (or (boolean (some #(hit? targets classes %) ts))
+                (recur (rest claims) (into targets ts) (into classes cs)))
+            false))))))
+
+(defn- flatten-entries
+  "The txs of entries `ids` in order, an evaluated entry by its outputs';
+  off an explicit stack."
+  [ids tx-of outputs-of]
+  (loop [stack (into () (rseq ids))
+         out (transient [])]
+    (if-let [id (peek stack)]
+      (if-let [outputs (outputs-of id)]
+        (recur (into (pop stack) (rseq outputs)) out)
+        (recur (pop stack) (conj! out (tx-of id))))
+      (persistent! out))))
+
+(defn eval-ops-loop
+  "The plain datascript txs `input-tx-data` (any seqable) comes to, as a
+  vector: each pass evaluates every sy op of the one before, in place, until
+  none is left, checking each pass as assert-safe-series-batch would.
+
+  Each tx is an entry; an evaluated entry's outputs are entries, and a plain
+  tx's entry is final, so a pass touches only the sy ops. The check compares
+  claim sets: on the first pass, after a pass with no apply-time op, or when
+  an op outputs a tx it did not carry, it compares every op of the pass;
+  otherwise only ops one op output, since the earlier pass passed and a
+  carried tx claims a subset of what its carrier did. When it finds a
+  conflict, assert-safe-series-batch runs on the whole pass, so the throw is
+  the same. Nesting depth costs no stack and work is near linear in the size
+  of the input."
+  [db input-tx-data]
+  (let [txs (volatile! (transient []))
+        outputs (volatile! (transient []))
+        tx-of (fn [id] (nth @txs id))
+        outputs-of (fn [id] (nth @outputs id))
+        add! (fn [tx]
+               (let [id (count @txs)]
+                 (vswap! txs conj! tx)
+                 (vswap! outputs conj! nil)
+                 id))
+        roots (mapv add! input-tx-data)
+        holds-cache (identity-cache)
+        claim-caches {true (identity-cache) false (identity-cache)}]
+    (loop [;; [id parent-id carried?] of each sy op of this pass, in order
+           pending (into [] (comp (filter #(sy-op? (tx-of %)))
+                                  (map (fn [id] [id nil false])))
+                         roots)
+           checked-guarded? false]
+      (when (seq pending)
+        (let [guarded? (boolean (some (fn [[id]] (holds-apply-time-op? (tx-of id) holds-cache))
+                                      pending))
+              claims (fn [[id]] (claim-sets (tx-of id) guarded? (get claim-caches guarded?)))
+              all? (or (not checked-guarded?)
+                       (some (fn [[_id _parent carried? :as e]]
+                               (and (not carried?) (seq (first (claims e)))))
+                             pending))
+              groups (filter #(< 1 (count %))
+                             (if all? [pending] (partition-by second pending)))]
+          (when (some #(conflicting? (map claims %)) groups)
+            (assert-safe-series-batch (flatten-entries roots tx-of outputs-of)))
+          (recur
+           (reduce
+            (fn [next-pending [id]]
+              (let [tx (tx-of id)
+                    carried (identity-cache)
+                    _ (doseq [c (inner-txs tx)] (cache! carried c true))
+                    ids (mapv add! (eval-tx db tx))]
+                (vswap! outputs assoc! id ids)
+                (into next-pending
+                      (comp (filter #(sy-op? (tx-of %)))
+                            (map (fn [c] [c id (cached? carried (tx-of c))])))
+                      ids)))
+            []
+            pending)
+           guarded?))))
+    (flatten-entries roots tx-of outputs-of)))
 
 (defn with
   "Similar to datascript `with`, but supports Syandus extensions to the

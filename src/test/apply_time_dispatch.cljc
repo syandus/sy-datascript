@@ -1,5 +1,7 @@
 (ns test.apply-time-dispatch
   (:require
+   #?(:clj [clojure.edn :as edn]
+      :cljs [cljs.reader :as edn])
    [clojure.test :as t :refer [is deftest testing]]
    [datascript.core :as ds]
    [sy-datascript.core :as sds]))
@@ -260,3 +262,103 @@
       (is (= [[:series :a/uuid :i]] (sds/series-targets (cas (delete-a "a2")) true)))
       (is (nil? (ex-type #(sds/with fixture [(cas (delete-a "a2")) (delete-a "a3")]))))
       (is (nil? (ex-type #(sds/with fixture [(only (delete-a "a2")) (delete-a "a3")])))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defn- referrers-guard
+  "Applies `txs` only when the parents holding child `c` are exactly `ps`."
+  [c ps & txs]
+  (into [:sy/if-referrers :parent/child [:child/uuid c]
+         (mapv (fn [p] [:parent/uuid p]) ps)]
+        txs))
+
+(deftest if-referrers-through-with-test
+  (testing "the guard alone"
+    (is (flagged? (apply-tx fixture [(referrers-guard "c1" ["p1"] flag)])))
+    (is (not (flagged? (apply-tx fixture [(referrers-guard "c1" ["p2"] flag)]))))
+    (is (not (flagged? (apply-tx fixture [(referrers-guard "c1" [] flag)])))))
+  (testing "it reads the db before its batch"
+    (is (flagged? (apply-tx fixture [[:db/add [:parent/uuid "p2"] :parent/child [:child/uuid "c1"]]
+                                     (referrers-guard "c1" ["p1"] flag)]))))
+  (testing "nested in if-values"
+    (let [outer (fn [expected inner]
+                  [:sy/if-values [:parent/uuid "p2"] :parent/child
+                   (mapv (fn [c] [:child/uuid c]) expected) inner])]
+      (is (flagged? (apply-tx fixture [(outer ["d1" "d2"] (referrers-guard "c1" ["p1"] flag))])))
+      (is (not (flagged? (apply-tx fixture [(outer ["d1" "d2"] (referrers-guard "c1" ["p2"] flag))]))))
+      (is (not (flagged? (apply-tx fixture [(outer ["d1"] (referrers-guard "c1" ["p1"] flag))]))))
+      (is (flagged? (apply-tx fixture [(referrers-guard "c1" ["p1"]
+                                                        (outer ["d1" "d2"] flag))])))))
+  (testing "inside a sequence it sees the earlier elements"
+    (is (flagged? (apply-tx fixture [[:sy/sequence
+                                      (migrate "c1" "p1" "p2" 0)
+                                      (referrers-guard "c1" ["p2"] flag)]])))
+    (is (not (flagged? (apply-tx fixture [[:sy/sequence
+                                           (migrate "c1" "p1" "p2" 0)
+                                           (referrers-guard "c1" ["p1"] flag)]]))))
+    (is (flagged? (apply-tx fixture [[:sy/sequence
+                                      [:db.fn/retractEntity [:child/uuid "c1"]]
+                                      (referrers-guard "c2" ["p1"] flag)]])))
+    (is (not (flagged? (apply-tx fixture [[:sy/sequence
+                                           [:db.fn/retractEntity [:parent/uuid "p1"]]
+                                           (referrers-guard "c2" ["p1"] flag)]])))))
+  (testing "the carried txs apply when it passes"
+    (let [db (apply-tx fixture [(referrers-guard "a1" [] (delete-a "a1"))])]
+      ;; no parent holds a :child/uuid "a1": the target does not resolve
+      (is (= [["a1" 0] ["a3" 2] ["a2" 5]] (a-series db))))
+    (let [db (apply-tx fixture [(referrers-guard "c2" ["p1"] (detach "c2"))])]
+      (is (= [["c1" 0] ["c3" 1]] (children db "p1")))
+      (is (= [] (parents-of db "c2"))))))
+
+(deftest if-referrers-batch-checks-test
+  (testing "a plain batch with a series op on the series it carries throws"
+    (doseq [pair [[(referrers-guard "c1" ["p1"] (delete-a "a2")) (delete-a "a3")]
+                  [(referrers-guard "c1" ["p1"] (detach "c2")) (renumber-children "p2")]
+                  [(referrers-guard "c1" ["p1"] (new-child "p1" "c4")) (new-child "p1" "c5")]
+                  [(referrers-guard "c1" ["p1"] (delete-a "a2")) [:sy/sequence (delete-a "a3")]]]]
+      (is (= unsafe (ex-type #(sds/with fixture pair))) (pr-str pair))
+      (is (nil? (ex-type #(sds/with fixture [(into [:sy/sequence] pair)])))
+          "the same pair inside one sequence is allowed")))
+  (testing "it claims the union of its carried txs' targets"
+    (is (= [[:series :a/uuid :i]
+            [:parented [:parent/uuid "p1"] :parent/child :child/uuid :j]]
+           (sds/series-targets (referrers-guard "c1" ["p1"] (delete-a "a2") (new-child "p1" "c4")))))
+    (is (empty? (sds/series-targets (referrers-guard "c1" ["p1"] flag))))
+    (is (nil? (ex-type #(sds/with fixture [(referrers-guard "c1" ["p1"] (delete-a "a2"))
+                                           (renumber-children "p1")])))))
+  (testing "a tempid in its carried txs inside a sequence throws"
+    (doseq [tx [(referrers-guard "c1" ["p1"] {:db/id "t" :flag/uuid "x"})
+                (referrers-guard "c1" ["p1"] [:db/add -1 :flag/uuid "x"])]]
+      (is (= :sy-datascript/tempid-in-sequence
+             (ex-type #(sds/with fixture [[:sy/sequence tx]])))
+          (pr-str tx))
+      (is (nil? (ex-type #(sds/with fixture [tx]))) "outside a sequence it is allowed"))))
+
+(def tagged
+  "The fixture with an unindexed string attr :tag on c1 and c2."
+  (apply-tx fixture [{:child/uuid "c1" :tag "x"} {:child/uuid "c2" :tag "x"}]))
+
+(deftest if-referrers-round-trip-test
+  (doseq [tx [(referrers-guard "c1" ["p1"] flag (detach "c2"))
+              (referrers-guard "c1" [] flag)
+              (into [:sy/if-referrers :parent/child 3.0 []] [flag])
+              (into [:sy/if-referrers :parent/child 3.5 []] [flag])
+              [:sy/if-referrers :child/uuid "c1" [[:child/uuid "c1"]] flag]
+              [:sy/if-referrers :tag "x" [[:child/uuid "c2"] [:child/uuid "c1"]] flag]
+              [:sy/if-referrers :tag "x" [[:child/uuid "c1"]] flag]
+              [:sy/if-referrers :tag :x [] flag]]]
+    (let [read-tx (edn/read-string (pr-str tx))]
+      (is (= tx read-tx))
+      (is (= (sds/eval-ops-loop tagged [tx])
+             (sds/eval-ops-loop tagged [read-tx]))
+          (pr-str tx))))
+  (is (= [flag] (sds/eval-ops-loop tagged [[:sy/if-referrers :tag "x"
+                                            [[:child/uuid "c1"] [:child/uuid "c2"]]
+                                            flag]]))
+      "an unindexed value attr through the dispatch")
+  (doseq [tx [[:sy/if-referrers :data 1 [] flag]
+              [:sy/if-referrers :html/id ["c1" "title"] [] flag]]]
+    (is (= :sy-datascript/unsupported-referrer-target
+           (ex-type #(sds/with tagged [tx]))
+           (ex-type #(sds/with tagged [(edn/read-string (pr-str tx))])))
+        (pr-str tx))))

@@ -1,5 +1,7 @@
 (ns test.apply-time-guards
   (:require
+   #?(:clj [clojure.edn :as edn]
+      :cljs [cljs.reader :as edn])
    [clojure.test :as t :refer [is deftest testing]]
    [datascript.core :as ds]
    [sy-datascript.apply-time-guards :as g]))
@@ -275,3 +277,667 @@
       (is (= [] (guard "n1" :node/links ["n2" "n3" "n-missing"]))))
     (testing "no txs gives []"
       (is (= [] (g/if-values small-db [:sy/if-values [:node/uuid "n2"] :node/links []]))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; :sy/if-referrers
+
+(def referrer-schema
+  "The three shapes of referrer: a ref attr (an event's block), a
+  cardinality-many ref attr (a link's orb sets) and an unindexed string attr
+  (a decision's zone uuid)."
+  {:block/uuid {:db/unique :db.unique/identity}
+   :event/uuid {:db/unique :db.unique/identity}
+   :event/block {:db/valueType :db.type/ref}
+   :set/uuid {:db/unique :db.unique/identity}
+   :link/uuid {:db/unique :db.unique/identity}
+   :link/sets {:db/valueType :db.type/ref
+               :db/cardinality :db.cardinality/many}
+   :zone/uuid {:db/unique :db.unique/identity}
+   :decision/uuid {:db/unique :db.unique/identity}
+   :decision/zone {}
+   :flag/uuid {:db/unique :db.unique/identity}})
+
+(def referrer-db
+  "b1 <- e1 e2, b2 <- e3; s1 <- l1 l2, s2 <- l1; zone z1 <- d1 d2, z2 <- d3;
+  b3, s3 and z3 have no referrers."
+  (-> (ds/empty-db referrer-schema)
+      (apply-tx [{:block/uuid "b1"} {:block/uuid "b2"} {:block/uuid "b3"}
+                 {:set/uuid "s1"} {:set/uuid "s2"} {:set/uuid "s3"}
+                 {:zone/uuid "z1"} {:zone/uuid "z2"} {:zone/uuid "z3"}])
+      (apply-tx [{:event/uuid "e1" :event/block [:block/uuid "b1"]}
+                 {:event/uuid "e2" :event/block [:block/uuid "b1"]}
+                 {:event/uuid "e3" :event/block [:block/uuid "b2"]}
+                 {:event/uuid "e4"}
+                 {:link/uuid "l1" :link/sets [[:set/uuid "s1"] [:set/uuid "s2"]]}
+                 {:link/uuid "l2" :link/sets [[:set/uuid "s1"]]}
+                 {:link/uuid "l3"}
+                 {:decision/uuid "d1" :decision/zone "z1"}
+                 {:decision/uuid "d2" :decision/zone "z1"}
+                 {:decision/uuid "d3" :decision/zone "z2"}
+                 {:decision/uuid "d4"}])))
+
+(def referrer-flag {:flag/uuid "f" :flag/on true})
+
+(defn- referrer-guard [attr target expected]
+  (into [:sy/if-referrers attr target expected] [referrer-flag]))
+
+(defn- guard-passes? [db tx]
+  (= [referrer-flag] (g/if-referrers db tx)))
+
+(defn- guard-throw-type
+  "The :type of what the guard throws, or nil when it returns."
+  [db tx]
+  (try
+    (g/if-referrers db tx)
+    nil
+    (catch #?(:clj Exception :cljs :default) e
+      (or (:type (ex-data e)) :untyped))))
+
+(def referrer-cases
+  "Per shape: the attr, the target, its referrers, a referrer to add after
+  planning (an id attr and value), a target with no referrers and an
+  unresolved target."
+  [{:label "ref attr: an event retargeted onto a block being deleted"
+    :attr :event/block
+    :target [:block/uuid "b1"]
+    :expected [[:event/uuid "e1"] [:event/uuid "e2"]]
+    :add [:db/add [:event/uuid "e3"] :event/block [:block/uuid "b1"]]
+    :remove [:db/retract [:event/uuid "e2"] :event/block [:block/uuid "b1"]]
+    :quiet [:block/uuid "b3"]
+    :unresolved [:block/uuid "b-missing"]}
+   {:label "cardinality-many ref attr: a new link to an orb set being deleted"
+    :attr :link/sets
+    :target [:set/uuid "s1"]
+    :expected [[:link/uuid "l1"] [:link/uuid "l2"]]
+    :add [:db/add [:link/uuid "l3"] :link/sets [:set/uuid "s1"]]
+    :remove [:db/retract [:link/uuid "l2"] :link/sets [:set/uuid "s1"]]
+    :quiet [:set/uuid "s3"]
+    :unresolved [:set/uuid "s-missing"]}
+   {:label "unindexed string attr: a decision made for a zone being deleted"
+    :attr :decision/zone
+    :target "z1"
+    :expected [[:decision/uuid "d1"] [:decision/uuid "d2"]]
+    :add [:db/add [:decision/uuid "d4"] :decision/zone "z1"]
+    :remove [:db/retract [:decision/uuid "d2"] :decision/zone "z1"]
+    :quiet "z3"
+    :unresolved nil}])
+
+(deftest if-referrers-cases-test
+  (doseq [{:keys [label attr target expected add remove quiet unresolved]} referrer-cases]
+    (testing label
+      (let [guard (referrer-guard attr target expected)]
+        (testing "the exact set passes, in any order"
+          (is (guard-passes? referrer-db guard))
+          (is (guard-passes? referrer-db (referrer-guard attr target (vec (reverse expected))))))
+        (testing "a part or a superset of the set fails"
+          (is (not (guard-passes? referrer-db (referrer-guard attr target (vec (rest expected))))))
+          (is (not (guard-passes? referrer-db (referrer-guard attr target [])))))
+        (testing "a referrer added after planning fails"
+          (is (not (guard-passes? (apply-tx referrer-db [add]) guard))))
+        (testing "a referrer removed after planning fails"
+          (is (not (guard-passes? (apply-tx referrer-db [remove]) guard))))
+        (testing "an expected referrer deleted fails"
+          (is (not (guard-passes? (apply-tx referrer-db [[:db/retractEntity (second expected)]])
+                                  guard))))
+        (testing "an expected ref that does not resolve fails"
+          (is (not (guard-passes? referrer-db (referrer-guard attr target
+                                                              (conj expected [:event/uuid "e-missing"]))))))
+        (testing "empty expected refs with no referrers pass"
+          (is (guard-passes? referrer-db (referrer-guard attr quiet [])))
+          (is (not (guard-passes? referrer-db (referrer-guard attr quiet expected)))))
+        (testing "an unresolved target fails"
+          (if (some? unresolved)
+            (do
+              (is (not (guard-passes? referrer-db (referrer-guard attr unresolved []))))
+              (is (not (guard-passes? referrer-db (referrer-guard attr unresolved expected)))))
+            ;; a value attr's target is a plain value: one nobody holds has
+            ;; no referrers
+            (do
+              (is (guard-passes? referrer-db (referrer-guard attr "z-missing" [])))
+              (is (not (guard-passes? referrer-db (referrer-guard attr "z-missing" expected))))
+              (is (= :sy-datascript/unsupported-referrer-target
+                     (guard-throw-type referrer-db (referrer-guard attr nil []))))
+              (is (= :sy-datascript/unsupported-referrer-target
+                     (guard-throw-type referrer-db (referrer-guard attr nil expected)))))))))))
+
+(deftest if-referrers-literal-test
+  (testing "a deleted target fails even with no referrers expected"
+    (is (not (guard-passes? (apply-tx referrer-db [[:db/retractEntity [:block/uuid "b3"]]])
+                            (referrer-guard :event/block [:block/uuid "b3"] [])))))
+  (testing "an entity id works as target and as expected ref"
+    (let [b1 (ds/entid referrer-db [:block/uuid "b1"])
+          e1 (ds/entid referrer-db [:event/uuid "e1"])]
+      (is (guard-passes? referrer-db (referrer-guard :event/block b1 [e1 [:event/uuid "e2"]])))
+      (is (not (guard-passes? referrer-db (referrer-guard :event/block (+ 1000 b1) []))))))
+  (testing "a repeated expected ref counts once"
+    (is (guard-passes? referrer-db (referrer-guard :event/block [:block/uuid "b1"]
+                                                   [[:event/uuid "e1"] [:event/uuid "e2"]
+                                                    [:event/uuid "e1"]]))))
+  (testing "no txs gives []"
+    (is (= [] (g/if-referrers referrer-db [:sy/if-referrers :event/block [:block/uuid "b3"] []])))
+    (is (= [] (g/if-referrers referrer-db [:sy/if-referrers :event/block [:block/uuid "b1"] []]))))
+  (testing "txs come back in order"
+    (is (= [{:a 1} {:a 2}]
+           (g/if-referrers referrer-db [:sy/if-referrers :event/block [:block/uuid "b3"] []
+                                        {:a 1} {:a 2}])))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; the review's three findings, with decisions written out so the jvm and node
+;; must both reach them
+
+(def unsupported :sy-datascript/unsupported-referrer-target)
+
+(def mixed-values
+  "Stored values of mixed types, among them values datascript's index orders
+  inconsistently and numbers whose = differs between clj and cljs."
+  [{:k 1} (sorted-map :k 1) '(:k) [:k] 1 1.0 2.5 -1 "1"
+   9007199254740992 9007199254740993 9007199254740992.0])
+
+(deftest if-referrers-mixed-type-index-test
+  ;; finding 1: an :avet slice over mixed types can miss an equal value; value
+  ;; attrs are now always scanned and collection targets are refused
+  (doseq [schema [{:v {:db/index true}} {:v {}}]]
+    (let [db (ds/db-with (ds/empty-db schema)
+                         (concat
+                          [[:db/add 1 :v (sorted-map :k 1)]
+                           [:db/add 2 :v '(:k)]]
+                          (map-indexed (fn [i v] [:db/add (+ 10 i) :v v]) mixed-values)
+                          [[:db/add 30 :v "a"]
+                           [:db/add 31 :v :a]
+                           [:db/add 32 :v true]
+                           [:db/add 33 :v false]
+                           [:db/add 34 :v #uuid "00000000-0000-0000-0000-000000000001"]
+                           [:db/add 35 :v "a"]
+                           [:db/add 36 :v ""]]))
+          guard (fn [target expected] (referrer-guard :v target expected))]
+      (testing (pr-str schema)
+        (is (guard-passes? db (guard "a" [35 30])))
+        (is (not (guard-passes? db (guard "a" [30]))))
+        (is (guard-passes? db (guard "1" [18])))
+        (is (guard-passes? db (guard :a [31])))
+        (is (guard-passes? db (guard :k [])))
+        (is (guard-passes? db (guard true [32])))
+        (is (guard-passes? db (guard false [33])))
+        (is (guard-passes? db (guard #uuid "00000000-0000-0000-0000-000000000001" [34])))
+        (is (guard-passes? db (guard "" [36])))
+        (is (guard-passes? db (guard "b" [])))
+        (doseq [target [{:k 1} (sorted-map :k 1) '(:k) [:k] [] #{} nil]]
+          (is (= unsupported (guard-throw-type db (guard target []))) (pr-str target)))))))
+
+(deftest if-referrers-numeric-target-test
+  ;; finding 2: stored 1.0 and target 1, read from edn, are distinct on the
+  ;; jvm and equal on node; a numeric target is now refused on both
+  (doseq [schema [{:v {:db/index true}} {:v {}}]]
+    (let [db (ds/db-with (ds/empty-db schema)
+                         [[:db/add 1 :v (edn/read-string "1.0")]
+                          [:db/add 2 :v (edn/read-string "1")]
+                          [:db/add 3 :v 9007199254740993]])]
+      (testing (pr-str schema)
+        (doseq [text ["1" "1.0" "2" "9007199254740992" "9007199254740993" "-1" "0.5"]]
+          (is (= unsupported
+                 (guard-throw-type db (referrer-guard :v (edn/read-string text) [])))
+              text)
+          (is (= unsupported
+                 (guard-throw-type (ds/empty-db schema)
+                                   (referrer-guard :v (edn/read-string text) [])))
+              text))
+        (is (= unsupported (guard-throw-type db (referrer-guard :v #inst "2020-01-01" []))))
+        (is (guard-passes? db (referrer-guard :v "1" [])))))))
+
+(deftest if-referrers-exact-ref-id-test
+  ;; finding 3: a fractional id was truncated to an existing entity on the
+  ;; jvm; a numeric ref must now be an integral id from 1 to the highest
+  (let [schema {:event/block {:db/valueType :db.type/ref}
+                :block/name {:db/unique :db.unique/identity}}
+        db (ds/db-with (ds/empty-db schema)
+                       [[:db/add 1 :block/name "real"]
+                        [:db/add 2 :event/block 1]])
+        guard (fn [target expected] (referrer-guard :event/block target expected))]
+    (testing "a target that names no entity fails, without a throw"
+      (doseq [target [1.5 (edn/read-string "1.5") 0.5 1.0000001 ##NaN ##Inf ##-Inf 0 -1 3 2147483648
+                      9007199254740992 9007199254740993
+                      [:block/name "missing"]]]
+        (is (nil? (guard-throw-type db (guard target []))) (pr-str target))
+        (is (not (guard-passes? db (guard target []))) (pr-str target))
+        (is (not (guard-passes? db (guard target [2]))) (pr-str target))))
+    (testing "an integral value names that entity, whatever its number type"
+      (doseq [target [1 (edn/read-string "1.0") [:block/name "real"]]]
+        (is (guard-passes? db (guard target [2])) (pr-str target))
+        (is (not (guard-passes? db (guard target []))) (pr-str target))))
+    (testing "the same rule holds for expected refs"
+      (is (guard-passes? db (guard 1 [(edn/read-string "2.0")])))
+      (is (not (guard-passes? db (guard 1 [2.5]))))
+      (is (not (guard-passes? db (guard 1 [2 1.5]))))
+      (is (not (guard-passes? db (guard 1 [2 0]))))
+      (is (not (guard-passes? db (guard 1 [2 ##NaN]))))
+      (is (not (guard-passes? db (guard 1 [2 2147483648])))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; the re-review's findings: the same edn read on the jvm and on node must
+;; decide the same, so every decision below is written out
+
+(defn- rd [text]
+  (edn/read-string text))
+
+(defn- char-of
+  "The edn character literal `c` as this runtime reads it: a Character on the
+  jvm, a one-letter string on node."
+  [c]
+  (rd (str "\\" c)))
+
+(deftest if-referrers-character-test
+  ;; finding 1: node reads the edn character \x as the string "x"; the jvm now
+  ;; takes a Character as its one-letter string wherever a value is compared
+  (doseq [schema [{:v {:db/index true}} {:v {}}]]
+    (let [db (ds/db-with (ds/empty-db schema)
+                         (rd "[[:db/add 1 :v \\x] [:db/add 2 :v \"x\"] [:db/add 3 :v \"xy\"]
+                               [:db/add 4 :v \\é] [:db/add 5 :v :x]]"))
+          guard (fn [target expected] (referrer-guard :v target expected))]
+      (testing (pr-str schema)
+        (testing "the reviewer's case: a stored character is found by its string"
+          (let [db (ds/db-with (ds/empty-db schema) (rd "[[:db/add 1 :v \\x]]"))]
+            (is (= [] (g/if-referrers db (rd "[:sy/if-referrers :v \"x\" [] [:db/add 100 :flag true]]"))))
+            (is (= (rd "[[:db/add 100 :flag true]]")
+                   (g/if-referrers db (rd "[:sy/if-referrers :v \"x\" [1] [:db/add 100 :flag true]]"))))))
+        (testing "stored characters and strings are one value"
+          (is (not (guard-passes? db (guard "x" []))))
+          (is (not (guard-passes? db (guard "x" [2]))))
+          (is (guard-passes? db (guard "x" [1 2])))
+          (is (guard-passes? db (guard "é" [4])))
+          (is (guard-passes? db (guard "xy" [3]))))
+        (testing "a character target is supported and is its string"
+          (doseq [target [(char-of "x") (rd "\\x")]]
+            (is (guard-passes? db (guard target [2 1])) (pr-str target)))
+          (is (guard-passes? db (guard (char-of "é") [4])))
+          (is (guard-passes? db (guard (char-of "y") [])))
+          (is (not (guard-passes? db (guard (char-of "y") [1])))))
+        (testing "the reviewer's case: a character target on an empty db applies"
+          (is (= (rd "[[:db/add 100 :flag true]]")
+                 (g/if-referrers (ds/empty-db schema)
+                                 (rd "[:sy/if-referrers :v \\x [] [:db/add 100 :flag true]]")))))))))
+
+(deftest if-referrers-character-lookup-ref-test
+  ;; finding 1, lookup refs: a character stored under a unique key and a
+  ;; one-letter string name the same entity, either way round
+  (let [schema {:key {:db/unique :db.unique/identity}
+                :r {:db/valueType :db.type/ref}
+                :tag {}}
+        db (ds/db-with (ds/empty-db schema)
+                       (rd "[[:db/add 1 :key \\x] [:db/add 2 :key \"y\"] [:db/add 3 :key \"xy\"]
+                             [:db/add 10 :r 1] [:db/add 11 :r 2]
+                             [:db/add 1 :tag \"t\"] [:db/add 2 :tag \"t\"]]"))]
+    (testing "as the target"
+      (doseq [text ["\\x" "\"x\""]]
+        (is (guard-passes? db (referrer-guard :r [:key (rd text)] [10])) text)
+        (is (not (guard-passes? db (referrer-guard :r [:key (rd text)] []))) text))
+      (doseq [text ["\\y" "\"y\""]]
+        (is (guard-passes? db (referrer-guard :r [:key (rd text)] [11])) text))
+      (is (not (guard-passes? db (referrer-guard :r [:key (char-of "z")] [])))))
+    (testing "as expected refs"
+      (is (guard-passes? db (referrer-guard :tag "t" [[:key "x"] [:key "y"]])))
+      (is (guard-passes? db (referrer-guard :tag "t" [[:key (char-of "x")] [:key (char-of "y")]])))
+      (is (not (guard-passes? db (referrer-guard :tag "t" [[:key "x"]])))))
+    (testing "the reviewer's case, read from edn"
+      (is (= (rd "[[:db/add 100 :flag true]]")
+             (g/if-referrers db (rd "[:sy/if-referrers :r [:key \"x\"] [10] [:db/add 100 :flag true]]")))))))
+
+(def lookup-schema
+  {:key {:db/unique :db.unique/identity}
+   :v {:db/valueType :db.type/ref}
+   :tag {}})
+
+(def lookup-db
+  "Entity e (1 to 6) has a supported :key, a :tag \"t<e>\" and one referrer
+  20+e through :v; 7 and 8 have unsupported keys."
+  (ds/db-with (ds/empty-db lookup-schema)
+              (concat
+               [[:db/add 1 :key "s"]
+                [:db/add 2 :key :k]
+                [:db/add 3 :key #uuid "00000000-0000-0000-0000-000000000003"]
+                [:db/add 4 :key true]
+                [:db/add 5 :key false]
+                [:db/add 6 :key (char-of "c")]
+                [:db/add 7 :key 7]
+                [:db/add 8 :key [:k]]]
+               (for [e (range 1 9)]
+                 [:db/add (+ 20 e) :v e])
+               (for [e (range 1 9)]
+                 [:db/add e :tag (str "t" e)]))))
+
+(def supported-lookups
+  "Supported lookup values and the entity each names in `lookup-db`."
+  [["s" 1] [:k 2] [#uuid "00000000-0000-0000-0000-000000000003" 3]
+   [true 4] [false 5] [(char-of "c") 6] ["c" 6]])
+
+(def unsupported-lookups
+  "Lookup values the guard refuses, as edn text: numbers of every kind, nil,
+  collections and instants."
+  ["7" "7.0" "7N" "7M" "14/2" "9007199254740992" "9007199254740993" "-1" "0.5"
+   "nil" "[:k]" "(:k)" "{:k 1}" "#{}" "#{:k}" "[[:k]]" "#inst \"2020-01-01\""])
+
+(deftest if-referrers-lookup-ref-value-test
+  ;; finding 2: a lookup ref's value must pass the value-target rule, so
+  ;; numbers never select an entity on one runtime only
+  (testing "the reviewer's case: 2^53 neighbours in a lookup ref throw"
+    (let [db (ds/db-with (ds/empty-db lookup-schema)
+                         (rd "[[:db/add 1 :key 9007199254740992] [:db/add 2 :key 7] [:db/add 2 :v 1]]"))]
+      (doseq [text ["[:sy/if-referrers :v [:key 9007199254740993] [2] [:db/add 100 :flag true]]"
+                    "[:sy/if-referrers :v [:key 9007199254740992] [2] [:db/add 100 :flag true]]"
+                    "[:sy/if-referrers :v 1 [[:key 7]] [:db/add 100 :flag true]]"]]
+        (is (= unsupported (guard-throw-type db (rd text))) text))))
+  (testing "each supported value type names its entity"
+    (doseq [[value e] supported-lookups]
+      (is (guard-passes? lookup-db (referrer-guard :v [:key value] [(+ 20 e)])) (pr-str value))
+      (is (not (guard-passes? lookup-db (referrer-guard :v [:key value] []))) (pr-str value))
+      (is (guard-passes? lookup-db (referrer-guard :tag (str "t" e) [[:key value]])) (pr-str value))))
+  (testing "a supported value nobody holds names nothing"
+    (doseq [value ["missing" :missing (char-of "z") #uuid "00000000-0000-0000-0000-000000000009"]]
+      (is (nil? (guard-throw-type lookup-db (referrer-guard :v [:key value] []))) (pr-str value))
+      (is (not (guard-passes? lookup-db (referrer-guard :v [:key value] []))) (pr-str value))))
+  (testing "each unsupported value type throws, as target or expected ref, whatever the db holds"
+    (doseq [text unsupported-lookups
+            :let [ref [:key (rd text)]]
+            db [lookup-db (ds/empty-db lookup-schema)]
+            tx [(referrer-guard :v ref [])
+                (referrer-guard :v ref [21])
+                (referrer-guard :v 1 [21 ref])
+                (referrer-guard :v [:key "missing"] [ref])
+                (referrer-guard :tag "t1" [ref])
+                (referrer-guard :tag "missing" [1 ref])]]
+      (is (= unsupported (guard-throw-type db tx)) (pr-str tx))))
+  (testing "an ident still resolves through datascript"
+    (is (not (guard-passes? lookup-db (referrer-guard :v :no-such-ident []))))))
+
+(deftest if-referrers-big-number-id-test
+  ;; finding 3: node reads every edn number as a double, so a numeric id is
+  ;; taken at its double value on the jvm too; these decisions are node's
+  (let [schema {:v {:db/valueType :db.type/ref} :name {}}
+        db (ds/db-with (ds/empty-db schema)
+                       [[:db/add 1 :name "one"]
+                        [:db/add 2 :name "two"]
+                        [:db/add 3 :v 2]
+                        [:db/add 2147483647 :name "max"]])
+        flag (rd "[:db/add 100 :flag true]")
+        expand (fn [target expected]
+                 (g/if-referrers db [:sy/if-referrers :v (rd target) (mapv rd expected) flag]))]
+    (testing "the reviewer's two BigDecimal ids round to live entities"
+      (is (= [flag] (expand "1.0000000000000000000000000001M" [])))
+      (is (= [flag] (expand "2147483647.000000000000000000000001M" []))))
+    (testing "BigDecimal, BigInt and ratio ids take their double value"
+      (doseq [text ["2" "2.0" "2M" "2.0M" "2N" "4/2" "2.0000000000000000000001M"
+                    "1.99999999999999999999M"]]
+        (is (= [flag] (expand text ["3"])) text)
+        (is (= [] (expand text [])) text))
+      (doseq [text ["3" "3M" "3N" "6/2" "3.0000000000000000000001M"]]
+        (is (= [flag] (expand "2" [text])) text)))
+    (testing "a double value that is not an integral live id names nothing"
+      (doseq [text ["1.5M" "3/2" "2147483648N" "2147483648M" "2147483647.5M" "0M" "0N"
+                    "-1N" "0.9999999M" "4N" "9007199254740993N"]]
+        (is (= [] (expand text [])) text)
+        (is (= [] (expand "2" ["3" text])) text)))))
+
+(deftest if-referrers-ratio-id-test
+  ;; node reads a ratio's two terms as doubles and divides them, so
+  ;; 9007199254740992/9007199254740993 is 1.0 there; the exact quotient
+  ;; rounds to 0.9999999999999999. These decisions are node's.
+  (let [schema {:v {:db/valueType :db.type/ref} :name {}}
+        db (ds/db-with (ds/empty-db schema)
+                       [[:db/add 1 :name "live"]
+                        [:db/add 2 :v 1]
+                        [:db/add 3 :v 2]])
+        flag (rd "[:db/add 101 :flag true]")
+        expand (fn [db target expected]
+                 (g/if-referrers db [:sy/if-referrers :v (rd target) (mapv rd expected) flag]))]
+    (testing "the reviewer's ratio as target names entity 1"
+      (is (= [flag] (expand db "9007199254740992/9007199254740993" ["2"])))
+      (is (= [] (expand db "9007199254740992/9007199254740993" []))))
+    (testing "a ratio as expected ref names its node value"
+      (is (= [flag] (expand db "1" ["18014398509481984/9007199254740993"])))
+      ;; 27021597764222977 rounds to 3 * 2^53 on node
+      (is (= [flag] (expand db "2" ["27021597764222977/9007199254740993"])))
+      (is (= [flag] (expand db "18014398509481984/9007199254740993"
+                            ["27021597764222977/9007199254740993"])))
+      (is (= [flag] (expand db "1" ["9007199254740993/4503599627370496"]))))
+    (testing "a ratio whose node value is not an integral live id names nothing"
+      (doseq [text ["3/2" "1/9007199254740993" "9007199254740992/3" "2147483648/1"
+                    "36028797018963968/9007199254740993" "-9007199254740992/9007199254740993"]]
+        (is (= [] (expand db text [])) text)
+        (is (= [] (expand db "1" ["2" text])) text)))
+    (testing "a ratio stored as a ref value is outside the contract: the runtimes store different datoms"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           [[:db/add 1 :name "live"]
+                            [:db/add 2 :v (rd "9007199254740992/9007199254740993")]])]
+        (is (= #?(:clj [flag] :cljs []) (expand db "1" [])))))
+    (testing "a ratio whose terms pass 2^53 and share a factor is outside the contract: clj reduces it first"
+      ;; clj reads 2^53/(2^53+1), which node would read as 1; node reads the
+      ;; written terms as 3 * 2^53 and 3 * 2^53 + 4
+      (is (= #?(:clj [flag] :cljs [])
+             (expand db "27021597764222976/27021597764222979" ["2"]))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; comparison: the guard against a plain :aevt scan
+
+(def scan-schema
+  {:r/uuid {:db/unique :db.unique/identity}
+   :r/key {:db/unique :db.unique/identity}
+   :r/one {:db/valueType :db.type/ref}
+   :r/many {:db/valueType :db.type/ref
+            :db/cardinality :db.cardinality/many}
+   :r/idx {:db/index true}
+   :r/plain {}
+   :r/noise {}
+   :r/noise-ref {:db/valueType :db.type/ref}})
+
+(def scan-attrs [:r/one :r/many :r/idx :r/plain])
+
+(defn- portable
+  "`x` as node reads it: a jvm Character is its one-letter string."
+  [x]
+  #?(:clj (if (char? x) (str x) x)
+     :cljs x))
+
+(def target-values
+  "Supported value targets, characters among them, and Unicode strings."
+  ["z1" "z2" "" :z1 :z2 true false "c" "d" "é" "日本" "😀"
+   (char-of "c") (char-of "e") (char-of "é")
+   #uuid "00000000-0000-0000-0000-000000000001"
+   #uuid "00000000-0000-0000-0000-000000000002"])
+
+(def widened-values
+  "Stored values of other types: sets, nested vectors, instants."
+  [#{1 2} #{"z1"} [[1 "a"] [:b]] [["z1"]] #inst "2020-01-01" #inst "2021-06-01T12:00:00.000-00:00"])
+
+(def unsupported-targets
+  "Value targets the guard refuses."
+  [1 1.0 2.5 9007199254740993 nil {:k 1} (sorted-map :k 1) '(:k) [:k] ["z1"] #{}
+   #{"z1"} [[1 "a"] [:b]] #inst "2020-01-01" (rd "1N") (rd "1M")])
+
+(def key-values
+  "Values of the unique :r/key, distinct as node reads them: supported ones,
+  characters, and two numbers a lookup must refuse."
+  ["k1" "k2" :k1 #uuid "00000000-0000-0000-0000-000000000001" true false
+   (char-of "f") "g" 7 9007199254740992])
+
+(def unsupported-lookup-values
+  "Lookup ref values the guard refuses."
+  [7 7.0 9007199254740992 9007199254740993 (rd "7N") (rd "7M") nil [:k] {:k 1}
+   #{} #inst "2020-01-01"])
+
+(defn- gen-scan-fixture
+  "Entities n0.. with random refs, values and unique keys. Stored values come
+  from the supported targets; one fixture in three mixes in values of other
+  types (maps, lists, sorted maps, longs, doubles, 2^53 neighbours, sets,
+  nested vectors, instants), kept rare as they slow datascript's index."
+  [rng]
+  (let [nodes (mapv (fn [k] (str "n" k)) (range (+ 3 (rand-n rng 10))))
+        pool (if (= 0 (rand-n rng 3))
+               (into target-values (concat mixed-values widened-values))
+               target-values)
+        keys (zipmap nodes (shuffled rng key-values))
+        entity (fn [n]
+                 (cond-> {:r/uuid n}
+                   (= 0 (rand-n rng 2)) (assoc :r/idx (pick rng pool))
+                   (= 0 (rand-n rng 2)) (assoc :r/plain (pick rng pool))
+                   (and (contains? keys n) (< 0 (rand-n rng 3))) (assoc :r/key (get keys n))
+                   true (assoc :r/noise (rand-n rng 1000))))
+        junk (for [k (range (rand-n rng 20))]
+               (cond-> {:r/noise k}
+                 (= 0 (rand-n rng 3)) (assoc :r/idx (pick rng pool))))
+        refs (concat
+              (for [n nodes
+                    :when (< 0 (rand-n rng 3))]
+                [:db/add [:r/uuid n] :r/one [:r/uuid (pick rng nodes)]])
+              (for [n nodes
+                    m (random-subset rng nodes)]
+                [:db/add [:r/uuid n] :r/many [:r/uuid m]])
+              (for [n nodes
+                    :when (= 0 (rand-n rng 2))]
+                [:db/add [:r/uuid n] :r/noise-ref [:r/uuid (pick rng nodes)]]))
+        deleted (take (rand-n rng 3) (shuffled rng nodes))]
+    {:nodes nodes
+     :db (-> (ds/empty-db scan-schema)
+             (apply-tx (shuffled rng (concat (map entity nodes) junk)))
+             (apply-tx (shuffled rng refs))
+             (apply-tx (map (fn [n] [:db/retractEntity [:r/uuid n]]) deleted)))}))
+
+(defn- oracle-referrers
+  "The entities with a datom [e attr v], by a plain :aevt scan, a Character
+  taken as its string."
+  [db attr v]
+  (set (for [d (ds/datoms db :aevt attr)
+             :when (= (portable v) (portable (:v d)))]
+         (:e d))))
+
+(defn- uuid-eids
+  "Node name to entity id for every live node, by a plain scan."
+  [db]
+  (into {} (map (fn [d] [(:v d) (:e d)])) (ds/datoms db :aevt :r/uuid)))
+
+(defn- key-eids
+  "Each live :r/key value, as node reads it, to its entity, by a plain scan."
+  [db]
+  (into {} (map (fn [d] [(portable (:v d)) (:e d)])) (ds/datoms db :aevt :r/key)))
+
+(defn- other-spelling
+  "A one-letter string as an edn character and back; else the value."
+  [x]
+  (let [p (portable x)]
+    (if (and (string? p) (= 1 (count p)))
+      (if (= x p) (char-of p) p)
+      x)))
+
+(defn- ratio-of
+  "A ratio form node reads as `e`, with a denominator past 2^53 that node
+  rounds to 2^53, and its entity: the clj reader keeps it a ratio when `e`
+  shares no factor with 2^53+1 (3, 107 or 28059810762433), else a plain
+  ratio it reduces to `e`."
+  [e]
+  (if (and (not= 0 (mod e 3)) (not= 0 (mod e 107)))
+    [(rd (str (* e 9007199254740992) "/9007199254740993")) e]
+    [(rd (str (* 2 e) "/2")) e]))
+
+(defn- gen-ref
+  "A ref form and what it must resolve to: an entity id, nil for none, or
+  :throw. Lookup refs of live, deleted and missing nodes, by :r/uuid and by
+  :r/key (each value type, characters in either spelling, refused values),
+  live ids as longs, doubles, BigDecimals, BigInts and ratios (terms past
+  2^53 too), fractional ids and ids out of range."
+  [rng nodes eids keys]
+  (let [n (pick rng nodes)
+        e (get eids n)]
+    (case (rand-n rng 18)
+      0 [[:r/uuid "n-missing"] nil]
+      1 (if e [e e] [100000 nil])
+      2 (if e [(* 1.0 e) e] [0 nil])
+      3 (if e [(+ e 0.5) nil] [-1 nil])
+      4 [(pick rng [0 -1 2147483648 1.5 (rd "1.5M") (rd "2147483648N")]) nil]
+      5 (if e [(rd (str e "M")) e] [(rd "0M") nil])
+      6 (if e [(rd (str e "N")) e] [(rd "0N") nil])
+      7 (if e [(rd (str e ".0000000000000000000000001M")) e] [(rd "-1M") nil])
+      8 (if e [(rd (str e ".5M")) nil] [(rd "0.5M") nil])
+      9 (let [k (pick rng (concat key-values ["k-missing" :k-missing (char-of "z")]))
+            p (portable k)]
+          (if (or (string? p) (keyword? p) (uuid? p) (boolean? p))
+            [[:r/key (if (= 0 (rand-n rng 2)) k (other-spelling k))] (get keys p)]
+            [[:r/key k] :throw]))
+      10 [[:r/key (pick rng unsupported-lookup-values)] :throw]
+      13 (if e (ratio-of e) [(rd "1/9007199254740993") nil])
+      14 (if e [(rd (str (inc (* 2 e)) "/2")) nil] [(rd "9007199254740992/3") nil])
+      (11 12) (let [k (pick rng ["f" "g"])]
+                [[:r/key (if (= 0 (rand-n rng 2)) k (char-of k))] (get keys k)])
+      [[:r/uuid n] e])))
+
+(defn- gen-scan-case
+  "The tx, and the model's answer: :throw, or the referrers' expected
+  value and the expected refs' resolutions."
+  [rng {:keys [nodes db]} seed]
+  (let [eids (uuid-eids db)
+        keys (key-eids db)
+        attr (pick rng scan-attrs)
+        ref? (contains? #{:r/one :r/many} attr)
+        unsupported? (and (not ref?) (= 0 (rand-n rng 5)))
+        [target v] (cond
+                     ref? (gen-ref rng nodes eids keys)
+                     unsupported? [(pick rng unsupported-targets) :throw]
+                     :else (let [t (pick rng (conj target-values "z-missing"))]
+                             [t t]))
+        actual (if (and (some? v) (not= :throw v))
+                 (vec (sort (oracle-referrers db attr v)))
+                 [])
+        refs (case (rand-n rng 10)
+               0 (mapv (fn [e] [e e]) actual)
+               1 (mapv (fn [e] [e e]) actual)
+               2 (mapv (fn [e] [e e]) (rest actual))
+               3 (conj (mapv (fn [e] [e e]) actual) (gen-ref rng nodes eids keys))
+               4 []
+               5 (mapv (fn [e] [(* 1.0 e) e]) actual)
+               6 (conj (mapv (fn [e] [e e]) actual) [(+ (or (first actual) 1) 0.5) nil])
+               7 (mapv (fn [e] [(rd (str e "M")) e]) actual)
+               8 (conj (mapv (fn [e] [e e]) actual) (gen-ref rng nodes eids keys)
+                       (gen-ref rng nodes eids keys))
+               9 (mapv ratio-of actual))
+        refs (shuffled rng refs)
+        resolved (map second refs)]
+    {:attr attr
+     :v v
+     :tx (into [:sy/if-referrers attr target (mapv first refs)]
+               [{:flag/n seed}])
+     :model (cond
+              (or (= :throw v) (some #{:throw} resolved)) :throw
+              (and (some? v)
+                   (every? some? resolved)
+                   (= (set resolved) (set actual)))
+              [{:flag/n seed}]
+              :else [])}))
+
+(def referrer-comparison-seeds
+  "Seeds 1 to 600, one case each."
+  (range 1 601))
+
+(defn- run-referrer-case [seed]
+  (let [rng (make-rng seed)
+        fixture (gen-scan-fixture rng)
+        db (:db fixture)
+        {:keys [attr v tx model]} (gen-scan-case rng fixture seed)
+        v (when (not= :throw v) v)
+        oracle (if (some? v) (oracle-referrers db attr v) #{})
+        found (if (some? v) (g/referrers db attr v) #{})
+        expansion (try
+                    (g/if-referrers db tx)
+                    (catch #?(:clj Exception :cljs :default) e
+                      (if (= unsupported (:type (ex-data e))) :throw e)))]
+    (when-not (and (= oracle found)
+                   (= model expansion))
+      {:seed seed
+       :tx tx
+       :oracle oracle
+       :found found
+       :model model
+       :expansion expansion})))
+
+(deftest if-referrers-matches-scan-test
+  (let [failures (vec (keep run-referrer-case referrer-comparison-seeds))]
+    (is (<= 600 (count referrer-comparison-seeds)))
+    (is (empty? failures)
+        (str "failing seeds: " (pr-str (map :seed failures))
+             "\nfirst failure: " (pr-str (first failures))))))

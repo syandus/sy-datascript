@@ -348,7 +348,7 @@
   [tx]
   (case (first tx)
     :sy/sequence (rest tx)
-    (:sy/if-values :sy/compare-and-swap) (drop 4 tx)
+    (:sy/if-values :sy/if-referrers :sy/compare-and-swap) (drop 4 tx)
     (:sy/only-if-exists :sy/new-item-in-series) [(nth tx 3 nil)]
     :sy/new-item-in-parented-series [(nth tx 5 nil)]
     :sy/add-time-in-seconds [(nth tx 2 nil)]
@@ -588,6 +588,7 @@
 
         :sy/retract-owned-content (atg/retract-owned-content db tx)
         :sy/if-values (atg/if-values db tx)
+        :sy/if-referrers (atg/if-referrers db tx)
 
         [tx]))
     :else [tx]))
@@ -619,7 +620,8 @@
            :sy/retract-attr-of-children
 
            :sy/retract-owned-content
-           :sy/if-values})
+           :sy/if-values
+           :sy/if-referrers})
 
 (defn sy-op? [tx]
   (cond
@@ -634,7 +636,8 @@
     :sy/renumber-children
     :sy/retract-attr-of-children
     :sy/retract-owned-content
-    :sy/if-values})
+    :sy/if-values
+    :sy/if-referrers})
 
 (defn- inner-txs
   "The txs an op carries to apply later, or nil."
@@ -642,7 +645,7 @@
   (when (vector? tx)
     (case (first tx)
       :sy/sequence (rest tx)
-      (:sy/if-values :sy/compare-and-swap) (drop 4 tx)
+      (:sy/if-values :sy/if-referrers :sy/compare-and-swap) (drop 4 tx)
       :sy/only-if-exists (when (< 3 (count tx)) [(nth tx 3)])
       nil)))
 
@@ -699,7 +702,7 @@
         ;; elements of one sequence are separate batches, so the sequence
         ;; only claims the union of what they touch; a guard claims what it
         ;; may apply
-        (:sy/sequence :sy/if-values)
+        (:sy/sequence :sy/if-values :sy/if-referrers)
         (carried)
 
         (:sy/compare-and-swap :sy/only-if-exists)

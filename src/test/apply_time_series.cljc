@@ -558,8 +558,8 @@
            (ats/detach-everywhere db [:sy/detach-everywhere :parent/child :child/id :i "X"])))))
 
 (defn- now-ms []
-  #?(:clj (System/currentTimeMillis)
-     :cljs (.now js/Date)))
+  #?(:clj (/ (System/nanoTime) 1e6)
+     :cljs (js/Date.now)))
 
 ;; layers of two entities, each pointing through its own many-valued unique ref
 ;; alias at both entities of the layer below: every path down reaches the same
@@ -1043,10 +1043,6 @@
     (is (= (master-entity-key mx e #{}) (#'ats/entity-key kx e #{})) msg)
     (is (= (master-entity-key mx e #{x}) (#'ats/entity-key kx e #{x})) msg)
     (is (= (master-lookup-ref mx e) (#'ats/lookup-ref kx e)) msg)))
-
-(defn- now-ms []
-  #?(:clj (/ (System/nanoTime) 1e6)
-     :cljs (js/Date.now)))
 
 (deftest cyclic-alias-graph-time-test
   ;; the review's fixture: 16 layers of targets, each layer's two targets

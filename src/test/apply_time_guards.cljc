@@ -15,7 +15,11 @@
    :node/parent {:db/valueType :db.type/ref}
    :node/links {:db/valueType :db.type/ref
                 :db/cardinality :db.cardinality/many}
-   :flag/uuid {:db/unique :db.unique/identity}})
+   :flag/uuid {:db/unique :db.unique/identity}
+   ;; a unique tuple attr, which lookup refs in the guards must not use
+   :node/tuple {:db/valueType :db.type/tuple
+                :db/tupleAttrs [:node/uuid :flag/uuid]
+                :db/unique :db.unique/identity}})
 
 (def content-attrs [:html/id :text/id])
 
@@ -110,32 +114,52 @@
         links (into {}
                     (map (fn [n] [n (set (random-subset rng nodes))]))
                     nodes)
-        deleted (set (take (rand-n rng 3) (shuffled rng nodes)))]
+        deleted (set (take (rand-n rng 3) (shuffled rng nodes)))
+        ;; refs stored as integral doubles, as a jvm writer may store them
+        doubles (set (filter (fn [_] (= 0 (rand-n rng 3)))
+                             (concat (for [[n p] parents] [n :node/parent p])
+                                     (for [[n ls] links l (sort ls)] [n :node/links l]))))
+        ;; a fractional value stored under a ref attr, naming no entity
+        garbage (when (= 0 (rand-n rng 3))
+                  {(pick rng nodes) (pick rng [:node/parent :node/links])})]
     {:content content
      :nodes nodes
      :parents parents
      :links links
-     :deleted deleted}))
+     :deleted deleted
+     :doubles doubles
+     :garbage garbage}))
+
+(def garbage-ref
+  "A fractional ref value far above every entity id of a fixture."
+  1000.5)
 
 (defn- build-db
   "Inserts the fixture in an order drawn from `order-seed`: entities, then
   refs, then deletes, each a shuffled batch, so entity ids differ between
   orders."
-  [{:keys [content nodes parents links deleted]} order-seed]
+  [{:keys [content nodes parents links deleted doubles garbage]} order-seed]
   (let [rng (make-rng order-seed)
         entity-txs (shuffled rng (concat content
                                          (map (fn [n] {:node/uuid n}) nodes)))
+        db (apply-tx (ds/empty-db schema) entity-txs)
+        ref (fn [n a target]
+              (if (contains? doubles [n a target])
+                (* 1.0 (ds/entid db [:node/uuid target]))
+                [:node/uuid target]))
         ref-txs (shuffled rng (concat
                                (for [[n p] parents]
-                                 [:db/add [:node/uuid n] :node/parent [:node/uuid p]])
+                                 [:db/add [:node/uuid n] :node/parent (ref n :node/parent p)])
                                (for [[n ls] links
                                      l ls]
-                                 [:db/add [:node/uuid n] :node/links [:node/uuid l]])))
+                                 [:db/add [:node/uuid n] :node/links (ref n :node/links l)])))
+        garbage-txs (for [[n a] garbage]
+                      [:db/add [:node/uuid n] a garbage-ref])
         delete-txs (shuffled rng (map (fn [n] [:db.fn/retractEntity [:node/uuid n]])
                                       deleted))]
-    (-> (ds/empty-db schema)
-        (apply-tx entity-txs)
+    (-> db
         (apply-tx ref-txs)
+        (apply-tx garbage-txs)
         (apply-tx delete-txs))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -152,26 +176,97 @@
                       (sort))]
            [:db/retractEntity [a v]]))))
 
+(defn- spec-node
+  "The node a ref spec names, by the id rule stated here and not by the
+  guard's resolver: a lookup by a live node's uuid, and its id as a long or as
+  an integral double, name it; a lookup of a deleted or missing node, a
+  fractional id (e + 0.5, e - 0.5), the id of no entity, a lookup whose
+  value is a number, tuple or nil, and a two-element ref whose first element
+  is not a :db/unique attr keyword or is a tuple attr name nothing. A lookup
+  list names what the lookup vector names."
+  [live [kind n]]
+  (case kind
+    (:lookup :list :eid :double) (when (contains? live n) n)
+    nil))
+
 (defn- model-if-values
-  [{:keys [nodes parents links deleted]} [_op [_ n] attr expected & txs]]
+  "Stored refs as integral doubles are their entities; a stored fractional
+  value matches no expected ref."
+  [{:keys [nodes parents links deleted garbage]} [_op entity-spec attr expected & txs]]
   (let [live (set (remove deleted nodes))
+        n (spec-node live entity-spec)
         actual (case attr
-                 :node/parent (set (filter live (keep identity [(get parents n)])))
-                 :node/links (set (filter live (get links n))))
-        expected (map second expected)]
-    (if (and (contains? live n)
-             (every? live expected)
+                 :node/parent (if (= :node/parent (get garbage n))
+                                #{:garbage}
+                                (set (filter live (keep identity [(get parents n)]))))
+                 :node/links (cond-> (set (filter live (get links n)))
+                               (= :node/links (get garbage n)) (conj :garbage)))
+        expected (map (fn [spec] (spec-node live spec)) expected)]
+    (if (and (some? n)
+             (every? some? expected)
              (= actual (set expected)))
       (vec txs)
       [])))
+
+(defn- spec-ref
+  "The ref form of a ref spec in `db`."
+  [db [kind n]]
+  (let [e (fn [] (ds/entid db [:node/uuid n]))]
+    (case kind
+      :lookup [:node/uuid n]
+      :list (list :node/uuid n)
+      :eid (e)
+      :double (* 1.0 (e))
+      :frac+ (+ (e) 0.5)
+      :frac- (- (e) 0.5)
+      :no-entity (+ n (:max-eid db))
+      :bad-lookup [:node/uuid n]
+      :malformed n)))
+
+(defn- materialize
+  "The if-values tx of `spec-tx` in `db`: each ref spec as its form there,
+  since entity ids differ between insertion orders."
+  [db spec-tx]
+  (if (= :sy/if-values (first spec-tx))
+    (let [[op entity-spec attr expected & txs] spec-tx]
+      (into [op (spec-ref db entity-spec) attr (mapv (fn [spec] (spec-ref db spec)) expected)]
+            txs))
+    spec-tx))
 
 (defn- gen-retract-owned-content [rng _fixture]
   [:sy/retract-owned-content
    (pick rng [[] [:html/id] [:text/id] [:html/id :text/id] [:text/id :html/id]])
    (shuffled rng (random-subset rng (conj owner-pool "G9")))])
 
+(defn- gen-spec
+  "A ref spec for node `n` in `mode`: :lookup, a lookup by uuid; :exact, a
+  live node's id as a long, an integral double, a lookup vector or a lookup
+  list; :faulty, those or
+  a fractional neighbour of a live id, the id of no entity, or a lookup whose
+  value the guard refuses, or a malformed two-element ref."
+  [rng mode live n]
+  (let [exact (fn []
+                (if (contains? live n)
+                  (pick rng [[:eid n] [:double n] [:lookup n] [:list n]])
+                  [:lookup n]))]
+    (case mode
+      :lookup [:lookup n]
+      :exact (exact)
+      :faulty (case (rand-n rng 9)
+                0 (if (contains? live n) [:frac+ n] [:lookup n])
+                1 (if (contains? live n) [:frac- n] [:lookup n])
+                2 [:no-entity (inc (rand-n rng 3))]
+                3 [:bad-lookup (pick rng [7 7.0 nil ["n0"] [:node/uuid "n0"]])]
+                4 [:malformed (pick rng [[42 "n0"] [:node/parent "n0"] [:node/links "n0"]
+                                         [:no/attr "n0"] ["node/uuid" "n0"] [nil "n0"]
+                                         [:content/body "n0"] [:node/tuple "n0"]
+                                         (list :node/tuple "n0") [:node/tuple ["n0" nil]]
+                                         [:node/tuple true] [:node/tuple :x]])]
+                (exact)))))
+
 (defn- gen-if-values [rng {:keys [nodes parents links deleted]} seed]
   (let [live (vec (remove deleted nodes))
+        live? (set live)
         n (pick rng (concat live live live (vec deleted) ["n-missing"]))
         attr (pick rng [:node/parent :node/links])
         actual (vec (sort (case attr
@@ -183,9 +278,11 @@
                    2 (conj actual (pick rng live))
                    3 (conj actual (or (pick rng (vec deleted)) "n-missing"))
                    4 []
-                   5 (random-subset rng nodes))]
-    (into [:sy/if-values [:node/uuid n] attr
-           (mapv (fn [u] [:node/uuid u]) (shuffled rng expected))]
+                   5 (random-subset rng nodes))
+        mode (pick rng [:lookup :exact :exact :faulty])]
+    (into [:sy/if-values (gen-spec rng mode live? n) attr
+           (mapv (fn [u] (gen-spec rng mode live? u))
+                 (shuffled rng expected))]
           [{:flag/uuid (str "flag" seed) :flag/on true}])))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -204,8 +301,8 @@
                         (gen-if-values rng fixture seed)])
         db1 (build-db fixture (* 2 seed))
         db2 (build-db fixture (inc (* 2 seed)))
-        expansion1 (f db1 tx)
-        expansion2 (f db2 tx)
+        expansion1 (f db1 (materialize db1 tx))
+        expansion2 (f db2 (materialize db2 tx))
         expected (model fixture tx)]
     (when-not (and (= expected expansion1)
                    (= expected expansion2)
@@ -213,6 +310,7 @@
                       (db-value (apply-tx db2 expansion2))))
       {:seed seed
        :tx tx
+       :tx1 (materialize db1 tx)
        :expected expected
        :expansion1 expansion1
        :expansion2 expansion2})))
@@ -726,7 +824,11 @@
    :r/idx {:db/index true}
    :r/plain {}
    :r/noise {}
-   :r/noise-ref {:db/valueType :db.type/ref}})
+   :r/noise-ref {:db/valueType :db.type/ref}
+   ;; a unique tuple attr, which lookup refs in the guards must not use
+   :r/tuple {:db/valueType :db.type/tuple
+             :db/tupleAttrs [:r/uuid :r/key]
+             :db/unique :db.unique/identity}})
 
 (def scan-attrs [:r/one :r/many :r/idx :r/plain])
 
@@ -841,11 +943,12 @@
   :throw. Lookup refs of live, deleted and missing nodes, by :r/uuid and by
   :r/key (each value type, characters in either spelling, refused values),
   live ids as longs, doubles, BigDecimals, BigInts and ratios (terms past
-  2^53 too), fractional ids and ids out of range."
+  2^53 too), fractional ids and ids out of range, lookup lists, and lookups
+  on the tuple attr :r/tuple, which throw."
   [rng nodes eids keys]
   (let [n (pick rng nodes)
         e (get eids n)]
-    (case (rand-n rng 18)
+    (case (rand-n rng 20)
       0 [[:r/uuid "n-missing"] nil]
       1 (if e [e e] [100000 nil])
       2 (if e [(* 1.0 e) e] [0 nil])
@@ -863,6 +966,10 @@
       10 [[:r/key (pick rng unsupported-lookup-values)] :throw]
       13 (if e (ratio-of e) [(rd "1/9007199254740993") nil])
       14 (if e [(rd (str (inc (* 2 e)) "/2")) nil] [(rd "9007199254740992/3") nil])
+      15 [(pick rng [[:r/tuple n] [:r/tuple true] [:r/tuple :x] [:r/tuple [n nil]]
+                     (list :r/tuple n)])
+          :throw]
+      16 [(list :r/uuid n) e]
       (11 12) (let [k (pick rng ["f" "g"])]
                 [[:r/key (if (= 0 (rand-n rng 2)) k (char-of k))] (get keys k)])
       [[:r/uuid n] e])))
@@ -941,3 +1048,254 @@
     (is (empty? failures)
         (str "failing seeds: " (pr-str (map :seed failures))
              "\nfirst failure: " (pr-str (first failures))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; :sy/if-values resolves ids as :sy/if-referrers does
+
+(deftest if-values-exact-id-test
+  ;; on the jvm ds/entid took 1.5 as entity 1 while node found nothing; ids
+  ;; now follow the if-referrers rule on both, with these decisions
+  (let [eid (fn [n] (ds/entid small-db [:node/uuid n]))
+        [n1 n2 n3] (map eid ["n1" "n2" "n3"])
+        flag {:flag/uuid "f" :flag/on true}
+        guard (fn [entity-ref attr expected]
+                (g/if-values small-db (into [:sy/if-values entity-ref attr expected] [flag])))]
+    (testing "an id as a long or an integral double (read from edn) passes alike"
+      (doseq [as [identity (fn [e] (rd (str e ".0"))) (fn [e] (* 1.0 e))]]
+        (is (= [flag] (guard (as n1) :node/links [(as n2) (as n3)])))
+        (is (= [flag] (guard (as n1) :node/links [[:node/uuid "n2"] (as n3)])))
+        (is (= [flag] (guard [:node/uuid "n2"] :node/parent [(as n1)])))
+        (is (= [] (guard (as n1) :node/links [(as n2)])))))
+    (testing "a fractional id fails as entity ref and as expected ref"
+      (doseq [f [(fn [e] (+ e 0.5)) (fn [e] (- e 0.5)) (fn [e] (rd (str e ".5")))]]
+        (is (= [] (guard (f n1) :node/links [n2 n3])))
+        (is (= [] (guard (f n2) :node/links [])))
+        (is (= [] (guard n1 :node/links [n2 (f n3)])))
+        (is (= [] (guard [:node/uuid "n2"] :node/parent [(f n1)])))))
+    (testing "the reviewer's case: 1.5 as entity ref and as expected ref"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           [[:db/add 1 :node/uuid "a"]
+                            [:db/add 2 :node/uuid "b"]
+                            [:db/add 2 :node/parent 1]])]
+        (is (= [flag] (g/if-values db (into [:sy/if-values 2 :node/parent [1]] [flag]))))
+        (is (= [flag] (g/if-values db (into [:sy/if-values (rd "2.0") :node/parent [(rd "1.0")]] [flag]))))
+        (is (= [] (g/if-values db (into [:sy/if-values 1.5 :node/links []] [flag]))))
+        (is (= [] (g/if-values db (into [:sy/if-values 2 :node/parent [1.5]] [flag]))))
+        (is (= [] (g/if-values db (into [:sy/if-values 2.5 :node/parent [1]] [flag]))))))
+    (testing "anything else names nothing, without a throw"
+      (doseq [ref [##NaN ##Inf ##-Inf 0 -1 0.5 2147483648 9007199254740993 nil "n1" (rd "\\a")
+                   :no-such-ident [:node/uuid] [:node/uuid "n1" "x"] #{}]]
+        (is (= [] (guard ref :node/links [])) (pr-str ref))
+        (is (= [] (guard n2 :node/links [ref])) (pr-str ref))))))
+
+(deftest if-values-lookup-value-test
+  ;; the consumer's lookup refs are [<kind>/uuid v] with a UUID or uuid
+  ;; string; other value types fail the guard and never throw
+  (let [schema {:kind/uuid {:db/unique :db.unique/identity}
+                :key {:db/unique :db.unique/identity}
+                :to {:db/valueType :db.type/ref
+                     :db/cardinality :db.cardinality/many}}
+        db (ds/db-with (ds/empty-db schema)
+                       [[:db/add 1 :kind/uuid #uuid "00000000-0000-0000-0000-000000000001"]
+                        [:db/add 2 :kind/uuid "00000000-0000-0000-0000-000000000002"]
+                        [:db/add 3 :key 7]
+                        [:db/add 4 :key [:k]]
+                        [:db/add 5 :key (char-of "x")]
+                        [:db/add 6 :key "y"]
+                        [:db/add 7 :key 9007199254740992]
+                        [:db/add 1 :to 2]
+                        [:db/add 2 :to 3]
+                        [:db/add 3 :to 4]
+                        [:db/add 6 :to 5]
+                        [:db/add 6 :to 1]])
+        flag {:flag/uuid "f" :flag/on true}
+        guard (fn [entity-ref expected]
+                (g/if-values db (into [:sy/if-values entity-ref :to expected] [flag])))
+        u1 [:kind/uuid #uuid "00000000-0000-0000-0000-000000000001"]
+        u2 [:kind/uuid "00000000-0000-0000-0000-000000000002"]]
+    (testing "a UUID and a uuid-string lookup pass"
+      (is (= [flag] (guard u1 [u2])))
+      (is (= [flag] (guard u1 [(rd "[:kind/uuid \"00000000-0000-0000-0000-000000000002\"]")])))
+      (is (= [flag] (guard (rd "[:kind/uuid #uuid \"00000000-0000-0000-0000-000000000001\"]") [2])))
+      (is (= [] (guard u1 []))))
+    (testing "numeric lookup values give [], though an entity holds the value"
+      (doseq [text ["7" "7.0" "7N" "7M" "14/2" "9007199254740992" "9007199254740993"]]
+        (is (= [] (guard [:key (rd text)] [])) text)
+        (is (= [] (guard [:key (rd text)] [4])) text)
+        (is (= [] (guard u2 [[:key (rd text)]])) text)))
+    (testing "tuple and other collection lookup values give []"
+      (doseq [text ["[:k]" "(:k)" "{:k 1}" "#{}" "nil" "#inst \"2020-01-01\""]]
+        (is (= [] (guard [:key (rd text)] [])) text)
+        (is (= [] (guard 3 [[:key (rd text)]])) text)))
+    (testing "a Character lookup value counts as its one-letter string, as node reads it"
+      ;; entity 5 holds the Character \x on the jvm and "x" on node
+      (is (= [flag] (guard [:key "y"] [[:key (rd "\\x")] u1])))
+      (is (= [flag] (guard [:key (rd "\\y")] [[:key "x"] u1])))
+      (is (= [] (guard [:key (rd "\\z")] [])))
+      (is (= [] (guard u1 [[:key (rd "\\z")]]))))))
+
+(deftest reducible-ratio-out-of-contract-test
+  ;; outside the portability contract: 9007199254740993/3002399751580331 is 3
+  ;; exactly, so clj reads 3; node reads the terms as 2^53 and
+  ;; 3002399751580331 and divides to 2.9999999999999996. Pinned as each
+  ;; runtime decides.
+  (let [db (ds/db-with (ds/empty-db {:v {:db/valueType :db.type/ref} :name {}})
+                       [[:db/add 1 :name "one"] [:db/add 2 :v 1]
+                        [:db/add 3 :name "three"] [:db/add 4 :v 3]])
+        flag (rd "[:db/add 101 :flag true]")
+        ratio "9007199254740993/3002399751580331"
+        expand (fn [f text] (f db (rd text)))]
+    (testing "if-referrers"
+      (is (= #?(:clj [flag] :cljs [])
+             (expand g/if-referrers (str "[:sy/if-referrers :v " ratio " [4] [:db/add 101 :flag true]]"))))
+      (is (= #?(:clj [flag] :cljs [])
+             (expand g/if-referrers (str "[:sy/if-referrers :name \"three\" [" ratio "] [:db/add 101 :flag true]]")))))
+    (testing "if-values"
+      (is (= #?(:clj [flag] :cljs [])
+             (expand g/if-values (str "[:sy/if-values 4 :v [" ratio "] [:db/add 101 :flag true]]"))))
+      (is (= #?(:clj [flag] :cljs [])
+             (expand g/if-values (str "[:sy/if-values " ratio " :v [] [:db/add 101 :flag true]]")))))))
+
+(deftest if-values-stored-ref-test
+  ;; review finding 1: a ref stored as an integral double is that entity on
+  ;; both runtimes; stored values go through the id rule before comparing
+  (let [schema {:v {:db/valueType :db.type/ref
+                    :db/cardinality :db.cardinality/many}
+                :w {}}
+        flag (rd "[:db/add 101 :flag true]")
+        expand (fn [db text] (g/if-values db (rd text)))]
+    (testing "the reviewer's case applies on both runtimes"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           (rd "[[:db/add 1 :db/ident :test/a] [:db/add 2 :v 1.0]]"))]
+        (is (= [flag] (expand db "[:sy/if-values 2.0 :v [1.0] [:db/add 101 :flag true]]")))
+        (is (= [flag] (expand db "[:sy/if-values 2 :v [1] [:db/add 101 :flag true]]")))
+        (is (= [flag] (expand db "[:sy/if-values 2 :v [:test/a] [:db/add 101 :flag true]]")))
+        (is (= [flag] (expand db "[:sy/if-values 2 :v [[:db/ident :test/a]] [:db/add 101 :flag true]]")))
+        (is (= [] (expand db "[:sy/if-values 2 :v [] [:db/add 101 :flag true]]")))
+        (is (= [] (expand db "[:sy/if-values 2 :v [1 2] [:db/add 101 :flag true]]")))))
+    (testing "doubles and longs stored together under a many attr"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           (rd "[[:db/add 1 :w \"a\"] [:db/add 3 :w \"c\"]
+                                 [:db/add 2 :v 1.0] [:db/add 2 :v 3]]"))]
+        (is (= [flag] (expand db "[:sy/if-values 2 :v [3.0 1] [:db/add 101 :flag true]]")))
+        (is (= [] (expand db "[:sy/if-values 2 :v [1] [:db/add 101 :flag true]]")))))
+    (testing "the reviewer's control: a stored 1.5 skips on both runtimes"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           (rd "[[:db/add 1 :db/ident :test/a] [:db/add 2 :v 1.5]]"))]
+        (doseq [expected ["[]" "[1]" "[1.0]" "[1.5]" "[:test/a]"]]
+          (is (= [] (expand db (str "[:sy/if-values 2 :v " expected " [:db/add 101 :flag true]]")))
+              expected))))
+    (testing "a stored value that is not a number matches no expected ref"
+      (let [db (ds/db-with (ds/empty-db schema)
+                           (rd "[[:db/add 1 :w \"x\"] [:db/add 2 :w \"y\"]]"))]
+        (is (= [] (expand db "[:sy/if-values 1 :w [] [:db/add 101 :flag true]]")))
+        (is (= [] (expand db "[:sy/if-values 1 :w [2] [:db/add 101 :flag true]]")))
+        (is (= [flag] (expand db "[:sy/if-values 1 :v [] [:db/add 101 :flag true]]")))))))
+
+(defn- values-throw-type
+  "The :type of what if-values throws, or nil when it returns."
+  [db tx]
+  (try
+    (g/if-values db tx)
+    nil
+    (catch #?(:clj Exception :cljs :default) e
+      (or (:type (ex-data e)) :untyped))))
+
+(deftest if-values-malformed-lookup-ref-test
+  ;; review finding 2: a two-element ref is a lookup ref only when its first
+  ;; element is a keyword the schema declares :db/unique; anything else names
+  ;; nothing, as entity ref or expected ref, and never throws
+  (let [schema {:v {:db/valueType :db.type/ref}
+                :key {:db/unique :db.unique/identity}
+                :code {:db/unique :db.unique/value}
+                :name {}
+                :idx {:db/index true}}
+        db (ds/db-with (ds/empty-db schema)
+                       [[:db/add 1 :key "x"]
+                        [:db/add 1 :name "x"]
+                        [:db/add 1 :idx "x"]
+                        [:db/add 2 :code "c"]
+                        [:db/add 2 :v 1]
+                        [:db/add 3 :v 2]])
+        flag (rd "[:db/add 101 :flag true]")
+        guard (fn [entity-ref expected]
+                (g/if-values db (into [:sy/if-values entity-ref :v expected] [flag])))]
+    (testing "the reviewer's case"
+      (is (nil? (values-throw-type db [:sy/if-values [42 "x"] :v [] flag])))
+      (is (= [] (g/if-values db (rd "[:sy/if-values [42 \"x\"] :v [] [:db/add 101 :flag true]]")))))
+    (testing "unique lookups resolve"
+      (is (= [flag] (guard 2 [[:key "x"]])))
+      (is (= [flag] (guard [:code "c"] [[:key "x"]])))
+      (is (= [flag] (guard 3 [[:code "c"]]))))
+    (testing "a malformed two-element ref gives [], as entity ref or expected ref"
+      (doseq [ref [[42 "x"] [1 "x"] ["key" "x"] [nil "x"] [:name "x"] [:idx "x"] [:v "x"]
+                   [:no-such-attr "x"] [:db/id "x"] '(42 "x") [[:key "x"] "x"]]]
+        (is (nil? (values-throw-type db [:sy/if-values ref :v [] flag])) (pr-str ref))
+        (is (= [] (guard ref [])) (pr-str ref))
+        (is (= [] (guard ref [1])) (pr-str ref))
+        (is (nil? (values-throw-type db [:sy/if-values 2 :v [ref] flag])) (pr-str ref))
+        (is (= [] (guard 2 [ref])) (pr-str ref))
+        (is (= [] (guard 2 [1 ref])) (pr-str ref))))
+    (testing "if-referrers keeps its throw for a malformed lookup ref"
+      (is (some? (guard-throw-type db [:sy/if-referrers :v [42 "x"] [] flag]))))))
+
+(def tuple-schema
+  "The reviewer's schema: a unique tuple attr over two unique attrs."
+  {:v {:db/valueType :db.type/ref}
+   :key {:db/unique :db.unique/identity}
+   :code {:db/unique :db.unique/value}
+   :tuple {:db/valueType :db.type/tuple
+           :db/tupleAttrs [:key :code]
+           :db/unique :db.unique/identity}})
+
+(def tuple-db
+  (ds/db-with (ds/empty-db tuple-schema)
+              (rd "[[:db/add 1 :key \"x\"] [:db/add 2 :code \"c\"] [:db/add 2 :v 1]]")))
+
+(deftest tuple-attr-lookup-ref-test
+  ;; review finding 1: datascript resolves a scalar lookup on a tuple attr by
+  ;; its tuple path, which throws on the jvm and finds nothing on node; the
+  ;; guards never pass one to datascript
+  (let [flag (rd "[:db/add 101 :flag true]")
+        tuple-refs (concat (for [text ["\"x\"" "true" ":x" "[\"x\" nil]"]]
+                             (rd (str "[:tuple " text "]")))
+                           [(rd "(:tuple \"x\")")])]
+    (testing "if-values: [] in either ref position, never a throw"
+      (is (= [] (g/if-values tuple-db (rd "[:sy/if-values [:tuple \"x\"] :v [] [:db/add 101 :flag true]]"))))
+      (is (= [] (g/if-values tuple-db (rd "[:sy/if-values 2 :v [[:tuple \"x\"]] [:db/add 101 :flag true]]"))))
+      (doseq [ref tuple-refs]
+        (is (nil? (values-throw-type tuple-db [:sy/if-values ref :v [] flag])) (pr-str ref))
+        (is (= [] (g/if-values tuple-db [:sy/if-values ref :v [] flag])) (pr-str ref))
+        (is (= [] (g/if-values tuple-db [:sy/if-values ref :v [1] flag])) (pr-str ref))
+        (is (nil? (values-throw-type tuple-db [:sy/if-values 2 :v [ref] flag])) (pr-str ref))
+        (is (= [] (g/if-values tuple-db [:sy/if-values 2 :v [ref] flag])) (pr-str ref))))
+    (testing "if-referrers: throws as target or expected ref, whatever the db holds"
+      (doseq [ref tuple-refs
+              db [tuple-db (ds/empty-db tuple-schema)]
+              tx [[:sy/if-referrers :v ref [] flag]
+                  [:sy/if-referrers :v ref [2] flag]
+                  [:sy/if-referrers :v 1 [2 ref] flag]
+                  [:sy/if-referrers :code "c" [ref] flag]
+                  [:sy/if-referrers :key "missing" [ref] flag]]]
+        (is (= unsupported (guard-throw-type db tx)) (pr-str tx))))
+    (testing "the scalar lookups beside the tuple still resolve"
+      (is (= [flag] (g/if-values tuple-db [:sy/if-values 2 :v [[:key "x"]] flag])))
+      (is (= [flag] (g/if-referrers tuple-db [:sy/if-referrers :v [:key "x"] [[:code "c"]] flag]))))))
+
+(deftest list-lookup-ref-test
+  ;; review finding 2: a two-element list with a unique keyword attr is a
+  ;; lookup ref and resolves alike on both runtimes
+  (let [flag (rd "[:db/add 101 :flag true]")]
+    (testing "the reviewer's cases apply"
+      (is (= [flag] (g/if-values tuple-db (rd "[:sy/if-values (:code \"c\") :v [(:key \"x\")] [:db/add 101 :flag true]]"))))
+      (is (= [flag] (g/if-values tuple-db (rd "[:sy/if-values 2 :v [(:key \"x\")] [:db/add 101 :flag true]]"))))
+      ;; entity 1 holds no :v
+      (is (= [flag] (g/if-values tuple-db (rd "[:sy/if-values (:key \"x\") :v [] [:db/add 101 :flag true]]"))))
+      (is (= [] (g/if-values tuple-db (rd "[:sy/if-values (:key \"x\") :v [(:code \"c\")] [:db/add 101 :flag true]]")))))
+    (testing "in if-referrers too"
+      (is (= [flag] (g/if-referrers tuple-db (rd "[:sy/if-referrers :v (:key \"x\") [(:code \"c\")] [:db/add 101 :flag true]]"))))
+      (is (= [] (g/if-referrers tuple-db (rd "[:sy/if-referrers :v (:key \"x\") [] [:db/add 101 :flag true]]")))))
+    (testing "a list lookup with a refused value or attr"
+      (is (= [] (g/if-values tuple-db (rd "[:sy/if-values 2 :v [(:key 7)] [:db/add 101 :flag true]]"))))
+      (is (= [] (g/if-values tuple-db (rd "[:sy/if-values 2 :v [(:v \"x\")] [:db/add 101 :flag true]]"))))
+      (is (= unsupported (guard-throw-type tuple-db (rd "[:sy/if-referrers :v (:key 7) [] [:db/add 101 :flag true]]")))))))

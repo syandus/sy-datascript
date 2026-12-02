@@ -73,31 +73,6 @@
             tuple-id-attrs))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; :sy/if-values
-
-(defn- existing-eid
-  "The entity id `ref` names when it holds at least one datom, else nil."
-  [db ref]
-  (when-let [e (ds/entid db ref)]
-    (when (first (ds/datoms db :eavt e))
-      e)))
-
-(defn if-values
-  "[:sy/if-values entity-ref attr expected-refs & txs]: `txs` only when the
-  entity exists, every expected ref resolves, and the entities `attr` points
-  to are exactly those refs; else []."
-  [db [_op entity-ref attr expected-refs & txs]]
-  (let [e (existing-eid db entity-ref)
-        expected (map (fn [ref] (existing-eid db ref)) expected-refs)]
-    (if (and (some? e)
-             (every? some? expected)
-             (= (set expected)
-                (set (map :v (ds/datoms db :eavt e attr)))))
-      (vec txs)
-      [])))
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; :sy/if-referrers
 
 (defn- portable-value
@@ -123,16 +98,27 @@
             :target target}))
 
 (defn- lookup-ref?
-  "True for a two-element lookup ref [attr value]."
+  "True for a two-element lookup ref [attr value], a vector or a list."
   [ref]
   (and (sequential? ref) (= 2 (count ref))))
 
+(defn- tuple-attr?
+  "True when the schema declares `a` a tuple attr (:db.type/tuple or
+  :db/tupleAttrs). Datascript resolves a lookup on one by its tuple path,
+  which throws on clj and finds nothing on cljs for a scalar value, so the
+  guards never pass one to datascript."
+  [db a]
+  (let [props (get (:schema db) a)]
+    (or (= :db.type/tuple (:db/valueType props))
+        (contains? props :db/tupleAttrs))))
+
 (defn- check-ref!
-  "Throws unless the value of lookup ref `ref` is a supported target; any
-  other ref passes."
-  [attr ref]
+  "Throws unless lookup ref `ref` names a supported lookup: its attr not a
+  tuple attr and its value a supported target. Any other ref passes."
+  [db attr ref]
   (when (and (lookup-ref? ref)
-             (not (referrer-target? (portable-value (second ref)))))
+             (or (tuple-attr? db (first ref))
+                 (not (referrer-target? (portable-value (second ref))))))
     (throw (unsupported-target attr ref))))
 
 (defn- lookup-eid
@@ -157,6 +143,18 @@
        (/ (double (numerator x)) (double (denominator x)))
        (double x))))
 
+(defn- integral-id
+  "The long a number names as an entity id, else nil: the double node's edn
+  reader gives for it (see `node-double`), when integral and from 1 to
+  datascript's highest entity id. 1.0, 2N, 2M and 4/2 give their integer;
+  1.5, 3/2, NaN and Infinity give nil."
+  [x]
+  #?(:clj (let [d (node-double x)]
+            (when (and (== d (Math/floor d)) (<= 1.0 d (double db/emax)))
+              (long d)))
+     :cljs (when (and (integer? x) (<= 1 x db/emax))
+             x)))
+
 (defn- exact-eid
   "The entity id `ref` names when it is an integer that holds at least one
   datom, else nil. A number is taken at the double node's edn reader gives
@@ -166,12 +164,7 @@
   by `check-ref!`) resolves through `lookup-eid`; an ident through datascript."
   [db ref]
   (let [e (cond
-            (number? ref)
-            #?(:clj (let [d (node-double ref)]
-                      (when (and (== d (Math/floor d)) (<= 1.0 d (double db/emax)))
-                        (long d)))
-               :cljs (when (and (integer? ref) (<= 1 ref db/emax))
-                       ref))
+            (number? ref) (integral-id ref)
 
             (lookup-ref? ref) (lookup-eid db ref)
 
@@ -219,9 +212,12 @@
   number is taken at the double node's edn reader gives for it (a ratio as
   its two terms read as doubles, then divided), which must be integral and
   from 1 to datascript's highest entity id (so 1.5 names nothing). A lookup ref
-  [attr value] resolves through datascript, and its value must be a string,
-  keyword, UUID or boolean, else the guard throws (see below): numbers are
-  refused there as 2^53 neighbours and 1 vs 1.0 do not agree on clj and cljs.
+  [attr value], a two-element vector or list, resolves through datascript;
+  its value must be a string, keyword, UUID or boolean and its attr must not
+  be a tuple attr (:db.type/tuple or :db/tupleAttrs), else the guard throws
+  (see below): numbers are refused there as 2^53 neighbours and 1 vs 1.0 do
+  not agree on clj and cljs, and datascript resolves a scalar lookup on a
+  tuple attr differently on each.
   An ident resolves through datascript. Referrers are read through :avet.
 
   For any other attr, `target` is the plain value and must be a string,
@@ -230,8 +226,8 @@
   `=`, never through :avet, so an indexed value attr costs a scan too. A
   value nobody holds has no referrers.
 
-  An unsupported value target or lookup ref value, in the target or any
-  expected ref, throws ex-info of :type
+  An unsupported value target, lookup ref value or tuple-attr lookup ref, in
+  the target or any expected ref, throws ex-info of :type
   :sy-datascript/unsupported-referrer-target, whatever the db holds.
 
   Empty `expected-refs` pass only when nothing has `target` under `attr`.
@@ -242,10 +238,10 @@
   [db [_op attr target expected-refs & txs]]
   (let [ref? (db/ref? db attr)]
     (if ref?
-      (check-ref! attr target)
+      (check-ref! db attr target)
       (when-not (referrer-target? (portable-value target))
         (throw (unsupported-target attr target))))
-    (run! (fn [ref] (check-ref! attr ref)) expected-refs)
+    (run! (fn [ref] (check-ref! db attr ref)) expected-refs)
     (let [v (if ref? (exact-eid db target) (portable-value target))
           expected (map (fn [ref] (exact-eid db ref)) expected-refs)]
       (if (and (some? v)
@@ -253,3 +249,72 @@
                (= (set expected) (referrers db attr v)))
         (vec txs)
         []))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; :sy/if-values
+
+(defn- values-eid
+  "The entity id `ref` names for :sy/if-values, by the resolver
+  :sy/if-referrers uses (`exact-eid`), else nil; it never throws for a value
+  that resolver refuses. A number names an entity only when node reads it as
+  an integral double from 1 to datascript's highest entity id (1.0 is 1; 1.5,
+  NaN and Infinity name nothing). A two-element [attr value], a vector or a
+  list, is a lookup ref only when `attr` is a keyword the schema declares
+  :db/unique and not a tuple attr, and names an entity only when its value,
+  a Character taken as its one-letter string, is a string, keyword, UUID or
+  boolean. A keyword is an ident. Anything else (nil, a string,
+  [42 \"x\"], a lookup on a non-unique, tuple or unknown attr, a collection
+  of another size) names nothing."
+  [db ref]
+  (cond
+    (lookup-ref? ref) (let [[lookup-attr value] ref]
+                        (when (and (keyword? lookup-attr)
+                                   (db/is-attr? db lookup-attr :db/unique)
+                                   (not (tuple-attr? db lookup-attr))
+                                   (referrer-target? (portable-value value)))
+                          (exact-eid db ref)))
+    (or (number? ref) (keyword? ref)) (exact-eid db ref)
+    :else nil))
+
+(defn if-values
+  "[:sy/if-values entity-ref attr expected-refs & txs]: `txs` only when the
+  entity exists, every expected ref resolves, and the entities `attr` points
+  to are exactly those refs; else [].
+
+  The entity ref and every expected ref resolve as in :sy/if-referrers, to an
+  integer entity id holding at least one datom, else the guard fails: a
+  number by the double node's edn reader gives for it (a ratio as its two
+  terms read as doubles, then divided), which must be integral and from 1 to
+  datascript's highest entity id, so 1.0 names entity 1 and 1.5 names
+  nothing; a lookup ref (a two-element vector or list) through datascript,
+  its value (a Character counts as its one-letter string) a string, keyword,
+  UUID or boolean, and its attr a keyword the schema declares :db/unique and
+  not a tuple attr; a keyword as an ident. Unlike :sy/if-referrers, a lookup
+  value of another type (a number, a tuple, nil), a lookup on an attr that is
+  not :db/unique (or not a keyword) or is a tuple attr, and any other ref fail
+  the guard and never throw.
+
+  The values `attr` holds are taken by the same numeric rule before the
+  sets are compared, so a stored ref of 1.0 is entity 1 on both runtimes; a
+  stored value that is not an integral id (1.5, out of range, not a number)
+  matches no expected ref, and the guard fails.
+
+  Portability: for identical guard edn, read on each runtime, against
+  databases holding equal datoms (values compared as node reads them), the
+  guard decides alike on clj and cljs. Outside that contract is edn the two
+  runtimes read or store differently before the guard runs: a Character and
+  its string as two :db.unique attr values (one entity on node, two on clj),
+  a Ratio or BigDecimal stored as a ref value (kept as is on clj, a double on
+  node), and a ratio whose terms pass 2^53 and share a factor (the clj reader
+  reduces it before the guard sees it, so its terms are not node's). Plain
+  transactions diverge on such data too."
+  [db [_op entity-ref attr expected-refs & txs]]
+  (let [e (values-eid db entity-ref)
+        expected (map (fn [ref] (values-eid db ref)) expected-refs)]
+    (if (and (some? e)
+             (every? some? expected)
+             (= (set expected)
+                (set (map (fn [d] (let [v (:v d)] (when (number? v) (integral-id v))))
+                          (ds/datoms db :eavt e attr)))))
+      (vec txs)
+      [])))

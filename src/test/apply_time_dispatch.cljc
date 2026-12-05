@@ -489,7 +489,9 @@
         c (pick! r ["c1" "c2" "c3" "d1" "d2"])
         pl [:parent/uuid p]
         c* (pick! r ["c1" "c2" "c3" "d1" "d2" "absent"])]
-    (case (draw! r 22)
+    (case (draw! r 24)
+      22 [:sy/detach-everywhere :parent/child :child/uuid (pick! r [:j :k :zzz]) c*]
+      23 [:sy/renumber-children pl :parent/child :child/uuid (pick! r [:k :zzz])]
       12 [:sy/new-item-in-series :a/uuid :i {:a/uuid (str "e" (draw! r 2))}]
       13 [:sy/reorder-item-in-series :a/uuid :i (pick! r ["a1" "a2" "a3"]) (draw! r 3)]
       14 [:sy/reorder-item-in-parented-series pl :parent/child :child/uuid :j c* (draw! r 3)]
@@ -518,7 +520,13 @@
   unless a draw of `fail-in` comes up 0."
   [r fail-in]
   (let [hold? (pos? (draw! r fail-in))]
-    (case (draw! r 5)
+    (case (draw! r 6)
+      ;; add-time on a guard of 5 elements appends the time as a carried
+      ;; tx: the output is a guard its carrier did not carry
+      5 [(fn [[tx]] [:sy/add-time-in-seconds 5
+                     [:sy/if-values [:a/uuid "a1"] :parent/child
+                      (if hold? [] [[:a/uuid "a2"]]) tx]])
+         1]
       0 [(fn [txs] (into [:sy/if-values [:parent/uuid "p2"] :parent/child
                           (if hold?
                             [[:child/uuid "d1"] [:child/uuid "d2"]]
@@ -565,15 +573,29 @@
                        (pick! r [[tx (leaf! r)] [(leaf! r) tx]])))))
       tx)))
 
+(defn- random-wide
+  "A holding guard carrying 1 to 6 add-time ops, each emitting a guard (holding
+  or failing) it did not carry, and a holding guard that keeps the pass
+  guarded: one pass of several fresh ops with different carriers."
+  [r]
+  (into [:sy/if-values [:a/uuid "a1"] :parent/child []]
+        (conj (vec (repeatedly (inc (draw! r 6))
+                               #(vector :sy/add-time-in-seconds 5
+                                        [:sy/if-values [:a/uuid "a1"] :parent/child
+                                         (pick! r [[] [[:a/uuid "a2"]]])
+                                         (random-tx r 2)])))
+              [:sy/if-values [:a/uuid "a1"] :parent/child [] (leaf! r)])))
+
 (defn- random-batch
-  "1 to 3 txs, each nested at most 50 deep; sometimes one of them again, the
-  same object, at the end."
+  "1 to 3 txs, each nested at most 50 deep or wide in fresh ops; sometimes one
+  of them again, the same object, at the end."
   [r]
   (binding [*leaf-pool* (volatile! [])]
     (let [depth (inc (draw! r 50))
           batch (vec (repeatedly (pick! r [1 1 1 2 3])
-                                 #(if (zero? (draw! r 3))
-                                    (random-chain r (- depth 3))
+                                 #(case (draw! r 4)
+                                    0 (random-chain r (- depth 3))
+                                    1 (random-wide r)
                                     (random-tx r depth))))]
       (if (zero? (draw! r 4))
         (conj batch (pick! r batch))
@@ -811,3 +833,82 @@
     (let [batch [(failing-outer (balanced n)) (renumber-children "outside")]]
       (is (<= (merged-count batch) (* n log2)) (str n " leaves"))
       (is (= [] (sds/eval-ops-loop fixture batch))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defn- target-visits
+  "Calls of parented-any-target while running `f`."
+  [f]
+  (let [visits (volatile! 0)
+        parented-any-target @#'sds/parented-any-target]
+    (with-redefs [sds/parented-any-target (fn [target]
+                                            (vswap! visits inc)
+                                            (parented-any-target target))]
+      (f))
+    @visits))
+
+(defn- wildcard-batch
+  "A failing guard over `n` detaches with distinct index attrs and one more
+  on :zzz, beside a renumber that conflicts with the :zzz one only."
+  [n]
+  (let [detach (fn [index-attr]
+                 [:sy/detach-everywhere :parent/child :child/uuid index-attr "c1"])]
+    [(failing-outer (apply hold (concat (map #(detach (keyword (str "i" %))) (range n))
+                                        [(detach :zzz)])))
+     [:sy/renumber-children [:parent/uuid "p1"] :parent/child :child/uuid :zzz]]))
+
+(deftest wildcard-fallback-linear-test
+  (doseq [[n log2] [[128 7] [256 8] [512 9]]]
+    (let [batch (wildcard-batch n)
+          actual (volatile! nil)
+          visits (target-visits #(vreset! actual (outcome (fn [] (sds/eval-ops-loop fixture batch)))))]
+      (is (<= visits (* n log2)) (str n " wildcards: " visits " visits"))
+      (is (= [:parented-any :parent/child :child/uuid :zzz] (:target (nth (:throw @actual) 2))))
+      (is (= (old-outcome batch) @actual)))))
+
+(defn- fresh-batch
+  "One sequence holding two `n`-deep renumber chains and an `n`-deep chain
+  whose every level emits, through add-time, a failing guard it did not
+  carry."
+  [n]
+  (let [fresh (chain n (fn [_ tx]
+                         (hold [:sy/add-time-in-seconds 5
+                                (failing-outer (renumber-children "synthetic"))]
+                               tx))
+                     flag)]
+    [[:sy/sequence (hold (renumber-chain n "q") (renumber-chain n "r") fresh)]]))
+
+(deftest fresh-guard-check-linear-test
+  ;; the input holds m = 3n series ops: n renumbers in each chain and one
+  ;; under each emitted guard
+  (binding [sds/*unix-timestamp* 1700000000]
+    (doseq [[n log2-m] [[128 8.585] [256 9.585] [512 10.585]]]
+      (let [batch (fresh-batch n)
+            actual (volatile! nil)
+            visits (target-visits #(vreset! actual (outcome (fn [] (sds/eval-ops-loop fixture batch)))))]
+        (is (<= visits (* 3 n log2-m)) (str "depth " n ": " visits " visits"))
+        (is (= 2 (count (:ok @actual))) "the two chains' flags")
+        (when (= 128 n)
+          ;; the old loop is quadratic here: compare at the smallest depth
+          (is (= (old-outcome batch) @actual)))))))
+
+(defn- wide-fresh-batch
+  "One holding guard carrying `n` add-time ops, each emitting a failing guard
+  over a renumber of its own parent, beside a holding guard that keeps the
+  pass guarded: the next pass holds `n` fresh ops of different carriers."
+  [n]
+  (let [ops (mapv (fn [i]
+                    [:sy/add-time-in-seconds 5
+                     (failing-outer (renumber-children (str "fresh" i)))])
+                  (range n))]
+    [(apply hold (conj ops (hold flag)))]))
+
+(deftest wide-fresh-check-linear-test
+  ;; the input holds m = n series ops, one renumber per add-time op
+  (binding [sds/*unix-timestamp* 1700000000]
+    (doseq [[n log2] [[128 7] [256 8] [512 9]]]
+      (let [batch (wide-fresh-batch n)
+            actual (volatile! nil)
+            visits (target-visits #(vreset! actual (outcome (fn [] (sds/eval-ops-loop fixture batch)))))]
+        (is (<= visits (* n log2)) (str n " fresh ops: " visits " visits"))
+        (is (= (old-outcome batch) @actual))))))

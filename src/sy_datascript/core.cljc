@@ -830,23 +830,31 @@
     ;; a [:parented-any ...] target conflicts with every other op on that
     ;; series under any parent
     (when-let [[target ops]
-               (->> (keys by-target)
-                    (filter (fn [target] (= :parented-any (first target))))
-                    (sort-by pr-str)
-                    (keep (fn [wildcard]
-                            (let [ops (->> by-target
-                                           (filter (fn [[target _ops]]
-                                                     (= wildcard (parented-any-target target))))
-                                           (mapcat second)
-                                           (sort-by :tx-index)
-                                           (reduce (fn [acc op]
-                                                     (if (= (:tx-index (peek acc)) (:tx-index op))
-                                                       acc
-                                                       (conj acc op)))
-                                                   []))]
-                              (when (< 1 (count ops))
-                                [wildcard ops]))))
-                    (first))]
+               (let [;; by-target's entries under each [:parented-any ...]
+                     ;; target, in by-target's order: indexed once, not
+                     ;; searched once per wildcard
+                     by-wildcard (delay
+                                   (reduce (fn [acc [target _ops :as entry]]
+                                             (if-let [wildcard (parented-any-target target)]
+                                               (update acc wildcard (fnil conj []) entry)
+                                               acc))
+                                           {}
+                                           by-target))]
+                 (->> (keys by-target)
+                      (filter (fn [target] (= :parented-any (first target))))
+                      (sort-by pr-str)
+                      (keep (fn [wildcard]
+                              (let [ops (->> (get @by-wildcard wildcard)
+                                             (mapcat second)
+                                             (sort-by :tx-index)
+                                             (reduce (fn [acc op]
+                                                       (if (= (:tx-index (peek acc)) (:tx-index op))
+                                                         acc
+                                                         (conj acc op)))
+                                                     []))]
+                                (when (< 1 (count ops))
+                                  [wildcard ops]))))
+                      (first)))]
       (throw (ex-info "Unsafe batched sy-datascript series operations"
                       {:type :sy-datascript/unsafe-series-batch
                        :target target
@@ -922,6 +930,22 @@
                 (recur (rest claims) (into targets ts) (into classes cs)))
             false))))))
 
+(defn- pair-conflicting?
+  "True when the txs whose claim sets `a` and `b` are conflict, as in
+  conflicting?; iterates only the smaller."
+  [a b]
+  (let [[[small-targets] [big-targets big-classes]]
+        (if (<= (count (first a)) (count (first b))) [a b] [b a])]
+    (boolean
+     (some (fn [t]
+             (let [w (parented-any-target t)]
+               (or (contains? big-targets t)
+                   (and (some? w)
+                        (if (= w t)
+                          (contains? big-classes w)
+                          (contains? big-targets w))))))
+           small-targets))))
+
 (defn- flatten-entries
   "The txs of entries `ids` in order, an evaluated entry by its outputs';
   off an explicit stack."
@@ -941,13 +965,25 @@
 
   Each tx is an entry; an evaluated entry's outputs are entries, and a plain
   tx's entry is final, so a pass touches only the sy ops. The check compares
-  claim sets: on the first pass, after a pass with no apply-time op, or when
-  an op outputs a tx it did not carry, it compares every op of the pass;
-  otherwise only ops one op output, since the earlier pass passed and a
-  carried tx claims a subset of what its carrier did. When it finds a
+  claim sets: on the first pass, or after a pass with no apply-time op, it
+  compares every op of the pass; otherwise only ops one op output, since the
+  earlier pass passed and a carried tx claims a subset of what its carrier
+  did, plus the ops output that their carrier did not carry (as
+  :sy/add-time-in-seconds can) with each other and, as one union, with every
+  other op. When it finds a
   conflict, assert-safe-series-batch runs on the whole pass, so the throw is
   the same. Nesting depth costs no stack and work is near linear in the size
-  of the input."
+  of the input.
+
+  For an input with more than one error, which one is thrown is not part of
+  the contract when one of them comes from realizing a lazy seq that throws
+  (a lazy batch, or a lazy value inside a tx): the input and the explicit
+  tempid scan of :sy/sequence may be realized in another order than before,
+  and chunked and unchunked seqs differ. An error raised while realizing a
+  lazy value inside an op that is never evaluated (one a failing guard
+  carries, say) may not surface at all; the loop before deep nesting raised
+  some such errors while it scanned series targets. Otherwise, with a single
+  error the throw is the same."
   [db input-tx-data]
   (let [txs (volatile! (transient []))
         outputs (volatile! (transient []))
@@ -970,13 +1006,29 @@
         (let [guarded? (boolean (some (fn [[id]] (holds-apply-time-op? (tx-of id) holds-cache))
                                       pending))
               claims (fn [[id]] (claim-sets (tx-of id) guarded? (get claim-caches guarded?)))
-              all? (or (not checked-guarded?)
-                       (some (fn [[_id _parent carried? :as e]]
-                               (and (not carried?) (seq (first (claims e)))))
-                             pending))
+              all? (not checked-guarded?)
               groups (filter #(< 1 (count %))
-                             (if all? [pending] (partition-by second pending)))]
-          (when (some #(conflicting? (map claims %)) groups)
+                             (if all? [pending] (partition-by second pending)))
+              ;; an op output that its carrier did not carry may claim
+              ;; anything: compare it with every other op of the pass
+              fresh (when-not all?
+                      (keep-indexed (fn [i [_id _parent carried? :as e]]
+                                      (when-not carried?
+                                        (let [c (claims e)]
+                                          (when (seq (first c)) [i c]))))
+                                    pending))]
+          (when (or (some #(conflicting? (map claims %)) groups)
+                    (and (seq fresh)
+                         (or (conflicting? (map second fresh))
+                             ;; every other op against the union of the
+                             ;; fresh ones: each costs the smaller of its
+                             ;; claims and the union, not one check per pair
+                             (let [union (merge-claims (mapv second fresh))
+                                   fresh-at (into #{} (map first) fresh)]
+                               (some (fn [j]
+                                       (and (not (contains? fresh-at j))
+                                            (pair-conflicting? union (claims (nth pending j)))))
+                                     (range (count pending)))))))
             (assert-safe-series-batch (flatten-entries roots tx-of outputs-of)))
           (recur
            (reduce

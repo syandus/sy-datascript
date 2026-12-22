@@ -11,7 +11,7 @@
         com.rpl/specter {:mvn/version "1.1.5"}
 
         ;; DB
-        datascript/datascript {:mvn/version "1.7.5"}}
+        datascript/datascript {:mvn/version "1.8.1"}}
 
  :aliases
  {:sy-datascript {:extra-deps {thheller/shadow-cljs {:mvn/version "3.2.0"}
